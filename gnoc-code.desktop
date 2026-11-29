@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=gnoc code
+GenericName=AI coding agent
+Comment=gnoc chat's desktop window: it asks before it changes anything
+Exec=gnoc-code
+Icon=gnoc-code
+Terminal=false
+Categories=Development;IDE;
+Keywords=gnoc;agent;ai;code;security;
+StartupNotify=true

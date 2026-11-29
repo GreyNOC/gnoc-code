@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>gnoc code</title>
+<link rel="icon" href="/favicon.ico">
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<div class="app" id="app" hidden>
+  <header class="top">
+    <div class="brand"><img src="/owl.png" alt="" width="26" height="26"><span>gnoc code</span></div>
+    <div class="where" id="where"></div>
+    <div class="grow"></div>
+    <span class="note" id="engineNote"></span>
+    <button class="btn ghost" id="openSettings" type="button">Settings</button>
+  </header>
+  <div class="body">
+    <nav class="side" aria-label="Sessions">
+      <button class="btn primary" id="newSession" type="button">New session</button>
+      <div id="sessionList" class="sessions"></div>
+      <div class="grow"></div>
+      <p class="fine">Version <span id="appVersion"></span></p>
+    </nav>
+
+    <main class="main" id="main">
+      <section class="view" id="viewEmpty">
+        <div class="empty">
+          <img src="/owl.png" alt="" width="64" height="64">
+          <h1>Start a session</h1>
+          <p>Pick a project folder. gnoc reads the code there, asks before it changes anything, and shows every step it takes.</p>
+          <button class="btn primary" id="newSession2" type="button">New session</button>
+        </div>
+      </section>
+
+      <section class="view" id="viewSession" hidden>
+        <div class="transcript" id="transcript" aria-live="polite"></div>
+        <div class="status" id="status" hidden><span class="eyes" aria-hidden="true">◉◉</span><span id="statusText"></span><span class="dim" id="statusTime"></span></div>
+        <form class="composer" id="composer">
+          <label class="sr" for="input">Message gnoc</label>
+          <textarea id="input" rows="3" placeholder="Tell gnoc what to do. Enter sends, Shift+Enter is a new line" maxlength="32000"></textarea>
+          <div class="bar">
+            <div class="modes" role="group" aria-label="Mode">
+              <button type="button" class="mode" data-mode="ask" aria-pressed="true">Ask</button>
+              <button type="button" class="mode" data-mode="edits" aria-pressed="false">Auto-accept edits</button>
+            </div>
+            <div class="grow"></div>
+            <span class="note mono" id="modelLabel"></span>
+            <button type="button" class="btn danger" id="stopBtn" hidden>Stop</button>
+            <button type="submit" class="btn primary" id="sendBtn">Send</button>
+          </div>
+          <p class="fine" id="modeNote" hidden>Auto-accept edits: file edits inside this folder go ahead without asking. Shell commands, commits and everything else still ask.</p>
+        </form>
+      </section>
+
+      <section class="view" id="viewChanges" hidden>
+        <div class="pagehead"><h1>Changes</h1><span class="note" id="changesWhere"></span><div class="grow"></div><button class="btn ghost" type="button" id="changesBack">Back to the session</button></div>
+        <div id="changesBody" class="changes"></div>
+      </section>
+
+      <section class="view" id="viewSettings" hidden>
+        <div class="pagehead"><h1>Permissions</h1><div class="grow"></div><button class="btn ghost" type="button" id="settingsBack">Back</button></div>
+        <div class="settings">
+          <p class="lead">Standing rules for what gnoc may do without asking. gnoc code reads them from <span class="mono" id="permFile"></span>, the same file gnoc chat uses. They live in your home, never in a repo, so a repo cannot grant itself anything. Change them with <span class="mono">/permissions</span> in gnoc chat.</p>
+          <h2>Your rules</h2>
+          <div id="permTable"></div>
+          <h2>Always asks</h2>
+          <p class="lead">No rule or mode switches these off.</p>
+          <ul class="asks">
+            <li>A commit, a push or a new pull request</li>
+            <li>A scan of another machine</li>
+            <li>Control of a desktop</li>
+            <li>Anything after web or email text in that turn</li>
+            <li>A plugin's own tool, until you allow it</li>
+            <li>A host outside the scope you set</li>
+          </ul>
+        </div>
+      </section>
+    </main>
+
+    <aside class="panel" id="panel" aria-label="Session details" hidden>
+      <div class="tabs" role="tablist">
+        <button type="button" role="tab" class="tab" data-tab="changes" aria-selected="true">Changes</button>
+        <button type="button" role="tab" class="tab" data-tab="info" aria-selected="false">Session</button>
+      </div>
+      <div class="tabbody" id="tabChanges"></div>
+      <div class="tabbody" id="tabInfo" hidden></div>
+    </aside>
+  </div>
+</div>
+
+<div class="gate" id="gate" hidden>
+  <img src="/owl.png" alt="" width="64" height="64">
+  <h1>Open gnoc code from its launcher</h1>
+  <p id="gateText">This window needs the link the gnoc code launcher opens. Start gnoc code from your apps menu, or run <span class="mono">gnoc-code</span> in a terminal.</p>
+</div>
+
+<dialog id="newDialog" aria-labelledby="newTitle">
+  <form method="dialog" id="newForm">
+    <h2 id="newTitle">New session</h2>
+    <label for="repoPath">Project folder</label>
+    <div class="pick">
+      <input id="repoPath" type="text" autocomplete="off" spellcheck="false" placeholder="my-project, or a full path" aria-describedby="newWhere newHelp">
+      <button class="btn" type="button" id="browseBtn" aria-expanded="false" aria-controls="browser">Browse</button>
+    </div>
+    <p class="where" id="newWhere" aria-live="polite"></p>
+    <section class="browser" id="browser" hidden aria-label="Pick a folder">
+      <div class="places" id="places"></div>
+      <nav class="crumbs" id="crumbs" aria-label="Folder path"></nav>
+      <ul class="dirs" id="dirs"></ul>
+      <p class="fine" id="browseNote"></p>
+      <div class="newhere" id="newHereRow" hidden>
+        <input id="newHereName" type="text" autocomplete="off" spellcheck="false" placeholder="New folder name" aria-label="New folder name">
+        <button class="btn" type="button" id="newHereGo">Create and start</button>
+      </div>
+      <div class="row"><button class="btn" type="button" id="newHere">New folder here</button><div class="grow"></div><button class="btn light" type="button" id="useHere">Use this folder</button></div>
+    </section>
+    <p class="fine" id="newHelp">Type a name to make that folder in your Downloads folder (an empty box makes a new one there), or Browse to pick a folder. A full path such as ~/projects/site works too, and is created if it is not there.</p>
+    <div class="recent" id="newRecent" hidden></div>
+    <p class="error" id="newError" role="alert"></p>
+    <div class="row"><div class="grow"></div><button class="btn ghost" value="cancel" type="button" id="newCancel">Cancel</button><button class="btn primary" type="submit" id="newGo">Start</button></div>
+  </form>
+</dialog>
+</body>
+</html>

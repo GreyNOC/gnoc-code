@@ -1,0 +1,51 @@
+#!/bin/sh
+# gnoc-code launcher. Installed as `gnoc-code` on your PATH (by install.sh, or /usr/bin/gnoc-code by the .deb).
+# It needs only python3 (3.10 or newer); everything else is checked and set up by `gnoc-code setup`, which the
+# first run starts by itself.
+set -eu
+
+self="$0"
+while [ -h "$self" ]; do
+  dir="$(cd -P "$(dirname "$self")" && pwd)"
+  self="$(readlink "$self")"
+  case "$self" in /*) ;; *) self="$dir/$self" ;; esac
+done
+APP="$(cd -P "$(dirname "$self")" && pwd)"
+
+PY="${PYTHON:-}"
+if [ -z "$PY" ]; then
+  for c in python3 python3.13 python3.12 python3.11 python3.10; do
+    if command -v "$c" >/dev/null 2>&1 && "$c" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
+      PY="$c"
+      break
+    fi
+  done
+fi
+
+if [ -z "$PY" ]; then
+  echo "gnoc code needs Python 3.10 or newer, and none was found." >&2
+  if command -v apt-get >/dev/null 2>&1; then fix="sudo apt-get install -y python3 python3-venv"
+  elif command -v dnf >/dev/null 2>&1; then fix="sudo dnf install -y python3"
+  elif command -v zypper >/dev/null 2>&1; then fix="sudo zypper install python3"
+  elif command -v pacman >/dev/null 2>&1; then fix="sudo pacman -S --needed python"
+  else fix=""
+  fi
+  if [ -n "$fix" ] && [ -t 0 ] && [ -t 2 ]; then
+    # shellcheck disable=SC2016 # the backticks are punctuation in the question
+    printf 'Install it now with `%s`? [Y/n] ' "$fix" >&2
+    read -r ans || ans=n
+    case "$ans" in ""|y|Y|yes|YES)
+      if command -v apt-get >/dev/null 2>&1; then sudo apt-get update || true; fi
+      # shellcheck disable=SC2086 # $fix is our own fixed command line, split on purpose
+      $fix
+      exec "$0" "$@" ;;
+    esac
+  fi
+  [ -n "$fix" ] && echo "Run:  $fix   then try again." >&2
+  exit 1
+fi
+
+# -I (isolated): the current folder, PYTHONPATH and the user's site-packages are not on the import path. Without it,
+# `python3 -m` imports from the current folder first, so running gnoc-code inside a repo that holds a folder
+# named gnoccode would run that repo's code. Only gnoc code's own folder is added, explicitly.
+exec "$PY" -I -c 'import sys; sys.path.insert(0, sys.argv.pop(1)); from gnoccode.cli import main; sys.exit(main(sys.argv[1:]))' "$APP" "$@"

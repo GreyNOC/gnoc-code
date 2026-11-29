@@ -1,0 +1,738 @@
+/* gnoc code's window. Plain JavaScript, no framework, no build step, no network beyond this server.
+ *
+ * One rule runs through all of it: text that came from a model, a tool, a file or a repo is only ever set with
+ * textContent. Nothing here parses HTML, so a tool output that contains markup shows as the markup, and the
+ * page's CSP (script-src 'self', no inline) is the second lock behind that. */
+"use strict";
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const el = (tag, cls, text) => {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined && text !== null) n.textContent = String(text);
+    return n;
+  };
+  const S = { sessions: [], current: null, es: null, seq: 0, view: "empty", tab: "changes", state: null,
+              turn: null, asks: new Map(), status: "idle", turnStarted: 0, timer: null, mode: "ask", home: "",
+              plan: null, browse: null, recentCount: 0 };
+
+  // ------------------------------------------------------------------ the API
+  async function api(method, path, body) {
+    const res = await fetch(path, {
+      method, credentials: "same-origin", cache: "no-store",
+      headers: { "X-Gnoc-Code": "1", "Content-Type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    let data = {};
+    try { data = await res.json(); } catch { data = {}; }
+    if (res.status === 401) { showGate(data.error); throw new Error(data.error || "signed out"); }
+    if (!res.ok) {
+      const err = new Error(data.error || `request failed (${res.status})`);
+      err.data = data;
+      throw err;
+    }
+    return data;
+  }
+
+  function showGate(text) {
+    $("app").hidden = true;
+    $("gate").hidden = false;
+    if (text) $("gateText").textContent = `${text}.`;
+  }
+
+  async function signIn() {
+    const m = /(?:^|[#&])t=([A-Za-z0-9_-]{20,})/.exec(location.hash);
+    if (!m) return;
+    // The token is in the fragment so it never reaches a server log or a Referer. Trade it once for an
+    // HttpOnly cookie, then take it out of the address bar and the history.
+    history.replaceState(null, "", location.pathname);
+    const res = await fetch("/api/auth", {
+      method: "POST", credentials: "same-origin", cache: "no-store",
+      headers: { "X-Gnoc-Code": "1", "Content-Type": "application/json", Authorization: `Bearer ${m[1]}` },
+      body: "{}",
+    });
+    if (!res.ok) {
+      let msg = "";
+      try { msg = (await res.json()).error; } catch { msg = ""; }
+      showGate(msg || "that launch link has expired: open gnoc code again");
+      throw new Error("auth");
+    }
+  }
+
+  // ------------------------------------------------------------------ views
+  function show(view) {
+    S.view = view;
+    for (const v of ["Empty", "Session", "Changes", "Settings"]) $(`view${v}`).hidden = view !== v.toLowerCase();
+    $("panel").hidden = view !== "session";
+  }
+
+  const ago = (ts) => {
+    if (!ts) return "";
+    const s = Math.max(0, Date.now() / 1000 - ts);
+    if (s < 60) return "now";
+    if (s < 3600) return `${Math.floor(s / 60)} min`;
+    if (s < 86400) return `${Math.floor(s / 3600)} h`;
+    return new Date(ts * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  };
+  const base = (p) => String(p || "").replace(/\/+$/, "").split("/").pop() || p;
+  const tilde = (p) => (S.home && String(p).startsWith(S.home) ? `~${String(p).slice(S.home.length)}` : String(p));
+  // A folder on a Windows drive, as Windows shows it (/mnt/c/Users/me/Downloads -> C:\Users\me\Downloads).
+  const pretty = (p) => {
+    const m = /^\/mnt\/([a-z])(\/.*)?$/.exec(String(p || ""));
+    return m ? `${m[1].toUpperCase()}:${(m[2] || "/").replace(/\//g, "\\")}` : tilde(p);
+  };
+
+  function renderSessions() {
+    const list = $("sessionList");
+    list.replaceChildren();
+    const groups = new Map();
+    for (const s of S.sessions) {
+      if (!groups.has(s.repo)) groups.set(s.repo, []);
+      groups.get(s.repo).push(s);
+    }
+    for (const [repo, rows] of groups) {
+      const g = el("div", "group");
+      const label = el("span", null, base(repo));
+      label.title = tilde(repo);
+      g.append(label);
+      for (const s of rows) {
+        const b = el("button", "sess");
+        b.type = "button";
+        b.setAttribute("aria-current", String(S.current === s.id));
+        b.append(el("span", "t", s.title));
+        const st = s.status === "working" || s.status === "starting" ? ["Working", "working"]
+          : s.status === "waiting" ? ["Waiting for you", "waiting"]
+          : s.status === "error" ? ["Needs attention", "error"] : [ago(s.updated), ""];
+        b.append(el("span", `s ${st[1]}`, st[0]));
+        b.addEventListener("click", () => openSession(s.id));
+        g.append(b);
+      }
+      list.append(g);
+    }
+  }
+
+  async function refreshState() {
+    try {
+      S.state = await api("GET", "/api/state");
+    } catch { return; }
+    S.sessions = S.state.sessions || [];
+    S.home = S.state.home || "";
+    $("appVersion").textContent = S.state.version;
+    $("engineNote").textContent = S.state.engine && S.state.engine.gnoc_chat ? `gnoc chat ${S.state.engine.gnoc_chat}` : "";
+    renderSessions();
+  }
+
+  // ------------------------------------------------------------------ a session
+  function openSession(id) {
+    const s = S.sessions.find((x) => x.id === id);
+    if (!s) return;
+    if (S.es) { S.es.close(); S.es = null; }
+    S.current = id;
+    S.seq = 0;
+    S.turn = null;
+    S.asks.clear();
+    S.status = s.status === "starting" ? "working" : s.status;
+    $("transcript").replaceChildren();
+    setMode(s.mode || "ask", false);
+    $("modelLabel").textContent = s.model || "";
+    const where = $("where");
+    where.replaceChildren(el("span", "repo", base(s.repo)));
+    renderSessions();
+    show("session");
+    renderInfo(s);
+    loadChanges();
+    S.es = new EventSource(`/api/sessions/${id}/events?after=0`);
+    S.es.onmessage = (m) => {
+      let ev;
+      try { ev = JSON.parse(m.data); } catch { return; }
+      if (typeof ev.seq !== "number" || ev.seq <= S.seq) return;
+      S.seq = ev.seq;
+      onEvent(ev);
+    };
+    updateStatus();
+    $("input").focus();
+  }
+
+  const scroller = () => $("transcript");
+  function append(node) {
+    const t = scroller();
+    const pinned = t.scrollHeight - t.scrollTop - t.clientHeight < 80;
+    t.append(node);
+    if (pinned) t.scrollTop = t.scrollHeight;
+  }
+
+  function promptLine() {
+    const s = S.sessions.find((x) => x.id === S.current);
+    const p = el("span", "prompt");
+    p.append(el("span", "b", "┌─["), el("span", "g", "gnoc"), el("span", "b", "]─["),
+      el("span", "r", base(s ? s.repo : "")), el("span", "b", "]"));
+    return p;
+  }
+
+  function newTurn() {
+    const box = el("div", "turn");
+    const cards = el("div", "cards");
+    const raw = el("details", "raw");
+    raw.append(el("summary", null, "Terminal output"));
+    const pre = el("pre");
+    raw.append(pre);
+    box.append(cards, raw);
+    append(box);
+    S.turn = { box, cards, raw, pre, partial: "", card: null, all: [] };
+    return S.turn;
+  }
+
+  // gnoc chat prints each tool call as "● name(args)" and its result under "⎿". Until gnoc chat emits typed
+  // events (see the engineering brief, phase 13), those two markers are read back into cards here; the full
+  // text is always one click away under "Terminal output", so nothing a heuristic misses is lost.
+  const TOOL_RE = /^\s*● ([a-z_][a-z0-9_]*)\((.*)\)\s*$/;
+  function feedProgress(turn, text) {
+    turn.pre.append(document.createTextNode(text));
+    const lines = (turn.partial + text).split("\n");
+    turn.partial = lines.pop();
+    for (const line of lines) {
+      const m = TOOL_RE.exec(line);
+      if (m) {
+        if (turn.card) closeCard(turn.card);
+        const card = el("div", "card");
+        const head = el("button", "head");
+        head.type = "button";
+        head.setAttribute("aria-expanded", "false");
+        const dot = el("span", "dot run");
+        head.append(dot, el("span", "tool", m[1]), el("span", "args", m[2]));
+        const out = el("pre", "out");
+        out.hidden = true;
+        head.addEventListener("click", () => {
+          out.hidden = !out.hidden;
+          head.setAttribute("aria-expanded", String(!out.hidden));
+        });
+        card.append(head, out);
+        turn.cards.append(card);
+        turn.card = { card, dot, out, bad: false };
+        continue;
+      }
+      if (turn.card && /^\s{2,}\S/.test(line)) {
+        const clean = line.replace(/^\s{4}⎿\s{0,2}/, "").replace(/^\s{4}/, "");
+        turn.card.out.append(document.createTextNode(`${clean}\n`));
+        if (/\b(refused|denied|error|failed|not allowed|blocked)\b/i.test(line)) turn.card.bad = true;
+        continue;
+      }
+      if (turn.card && line.trim()) closeCard(turn.card), (turn.card = null);
+    }
+    const t = scroller();
+    if (t.scrollHeight - t.scrollTop - t.clientHeight < 160) t.scrollTop = t.scrollHeight;
+  }
+  function closeCard(c) { c.dot.className = `dot ${c.bad ? "bad" : ""}`; }
+
+  function onEvent(ev) {
+    switch (ev.t) {
+      case "user": {
+        const box = el("div", "you");
+        box.append(promptLine(), el("p", null, ev.text));
+        append(box);
+        break;
+      }
+      case "turn_start":
+        newTurn();
+        S.turnStarted = ev.ts || Date.now() / 1000;
+        S.status = "working";
+        break;
+      case "progress":
+        feedProgress(S.turn || newTurn(), String(ev.text || ""));
+        break;
+      case "approval": approvalCard(ev); S.status = "waiting"; break;
+      case "approval_done": approvalDone(ev); S.status = "working"; break;
+      case "approval_auto": {
+        const first = String(ev.detail || "").split("\n")[0];
+        append(lineNode(`Auto-accepted ${ev.tool}: ${first}`));
+        break;
+      }
+      case "answer": {
+        const a = el("div", "answer");
+        renderMarkdown(a, String(ev.text || ""));
+        append(a);
+        break;
+      }
+      case "turn_end":
+        if (S.turn) {
+          if (S.turn.card) closeCard(S.turn.card);
+          if (!S.turn.pre.textContent) S.turn.raw.hidden = true;
+        }
+        if (ev.note) append(lineNode(ev.note));
+        S.turn = null;
+        S.status = "idle";
+        for (const [, a] of S.asks) if (!a.done) settleAsk(a, "No longer open.");
+        loadChanges();
+        refreshState();
+        break;
+      case "error": append(lineNode(ev.text, true)); break;
+      case "fatal":
+        append(lineNode(`${ev.text}. Run gnoc-code doctor in a terminal to see what is missing.`, true));
+        S.status = "error";
+        break;
+      case "worker_exit":
+        if (ev.code) append(lineNode(`gnoc stopped (exit ${ev.code}). Send a message to start it again.`, true));
+        S.status = "idle";
+        break;
+      case "ready":
+        if (ev.model) $("modelLabel").textContent = ev.model;
+        break;
+      case "mode": setMode(ev.mode, false); break;
+      default: break;
+    }
+    updateStatus();
+  }
+
+  function lineNode(text, err) {
+    const n = el("div", `line${err ? " err" : ""}`);
+    n.append(el("span", `dot ${err ? "bad" : ""}`), el("span", null, text));
+    return n;
+  }
+
+  function approvalCard(ev) {
+    const box = el("section", "ask");
+    box.setAttribute("aria-label", "Approval needed");
+    const h = el("h3");
+    h.append(el("span", "dot bad"), el("span", null, `gnoc wants to run ${ev.tool}`));
+    const pre = el("pre", null, ev.detail || "");
+    const row = el("div", "row");
+    const yes = el("button", "btn light", "Allow once");
+    const no = el("button", "btn", "Deny");
+    yes.type = no.type = "button";
+    const answer = async (val) => {
+      yes.disabled = no.disabled = true;
+      try { await api("POST", `/api/sessions/${S.current}/approve`, { id: ev.id, yes: val }); }
+      catch (e) { yes.disabled = no.disabled = false; row.append(el("span", "error", e.message)); }
+    };
+    yes.addEventListener("click", () => answer(true));
+    no.addEventListener("click", () => answer(false));
+    row.append(yes, no, el("span", "fine", "Nothing runs until you choose. No answer in 5 minutes is a no."));
+    box.append(h, pre, row);
+    append(box);
+    S.asks.set(ev.id, { box, row, h, done: false });
+    yes.focus({ preventScroll: true });
+  }
+
+  function settleAsk(a, text) {
+    a.done = true;
+    a.box.classList.add("done");
+    a.h.querySelector(".dot").className = "dot";
+    a.row.replaceChildren(el("span", "fine", text));
+  }
+  function approvalDone(ev) {
+    const a = S.asks.get(ev.id);
+    if (!a) return;
+    settleAsk(a, ev.yes ? "You allowed it once." : ev.timed_out ? "No answer in 5 minutes, so it was a no." : "You said no. gnoc was told.");
+  }
+
+  function updateStatus() {
+    const s = S.sessions.find((x) => x.id === S.current);
+    if (s) s.status = S.status;
+    const busy = S.status === "working" || S.status === "waiting";
+    $("status").hidden = !busy;
+    $("statusText").textContent = S.status === "waiting" ? "Waiting for you" : "Working";
+    $("stopBtn").hidden = !busy;
+    $("sendBtn").disabled = busy;
+    clearInterval(S.timer);
+    if (busy) {
+      const tick = () => { $("statusTime").textContent = `${Math.max(0, Math.round(Date.now() / 1000 - S.turnStarted))} s`; };
+      tick();
+      S.timer = setInterval(tick, 1000);
+    }
+    renderSessions();
+  }
+
+  function setMode(mode, send = true) {
+    S.mode = mode === "edits" ? "edits" : "ask";
+    for (const b of document.querySelectorAll(".mode")) b.setAttribute("aria-pressed", String(b.dataset.mode === S.mode));
+    $("modeNote").hidden = S.mode !== "edits";
+    if (send && S.current) api("POST", `/api/sessions/${S.current}/mode`, { mode: S.mode }).catch((e) => append(lineNode(e.message, true)));
+  }
+
+  // ------------------------------------------------------------------ markdown, safely
+  function inline(parent, text) {
+    const re = /(`[^`\n]+`|\*\*[^*\n]+\*\*)/g;
+    let last = 0;
+    for (const m of text.matchAll(re)) {
+      if (m.index > last) parent.append(document.createTextNode(text.slice(last, m.index)));
+      const tok = m[0];
+      parent.append(tok.startsWith("`") ? el("code", null, tok.slice(1, -1)) : el("strong", null, tok.slice(2, -2)));
+      last = m.index + tok.length;
+    }
+    if (last < text.length) parent.append(document.createTextNode(text.slice(last)));
+  }
+  function renderMarkdown(root, src) {
+    const lines = src.replace(/\r\n/g, "\n").split("\n");
+    let i = 0;
+    let para = [];
+    const flush = () => {
+      if (para.length) { const p = el("p"); inline(p, para.join(" ")); root.append(p); para = []; }
+    };
+    while (i < lines.length) {
+      const line = lines[i];
+      const fence = /^```\s*([\w+-]*)\s*$/.exec(line);
+      if (fence) {
+        flush();
+        const body = [];
+        i += 1;
+        while (i < lines.length && !/^```\s*$/.test(lines[i])) body.push(lines[i++]);
+        i += 1;
+        const pre = el("pre");
+        pre.append(el("code", null, body.join("\n")));
+        root.append(pre);
+        continue;
+      }
+      const h = /^(#{1,3})\s+(.*)$/.exec(line);
+      if (h) { flush(); const n = el(`h${h[1].length}`); inline(n, h[2]); root.append(n); i += 1; continue; }
+      if (/^\s*([-*]|\d+\.)\s+/.test(line)) {
+        flush();
+        const ordered = /^\s*\d+\./.test(line);
+        const list = el(ordered ? "ol" : "ul");
+        while (i < lines.length && /^\s*([-*]|\d+\.)\s+/.test(lines[i])) {
+          const li = el("li");
+          inline(li, lines[i].replace(/^\s*([-*]|\d+\.)\s+/, ""));
+          list.append(li);
+          i += 1;
+        }
+        root.append(list);
+        continue;
+      }
+      if (!line.trim()) { flush(); i += 1; continue; }
+      para.push(line.trim());
+      i += 1;
+    }
+    flush();
+  }
+
+  // ------------------------------------------------------------------ side panel, changes, settings
+  function renderInfo(s) {
+    const box = $("tabInfo");
+    box.replaceChildren();
+    const kv = (k, v) => { const d = el("div", "kv"); d.append(el("b", null, k), el("span", null, v)); box.append(d); };
+    kv("Folder", tilde(s.repo));
+    kv("Model", s.model || "set when gnoc starts");
+    kv("Started", s.created ? new Date(s.created * 1000).toLocaleString() : "");
+    box.append(el("p", "fine", "This session has its own gnoc chat state, so its goal and settings never change the chat open in your terminal."));
+  }
+
+  let lastChanges = null;
+  async function loadChanges() {
+    if (!S.current) return;
+    const id = S.current;
+    let c;
+    try { c = await api("GET", `/api/sessions/${id}/changes`); } catch { return; }
+    if (id !== S.current) return;
+    lastChanges = c;
+    const box = $("tabChanges");
+    box.replaceChildren();
+    const where = $("where");
+    where.querySelector(".branch")?.remove();
+    if (!c.git) { box.append(el("p", "fine", "This folder is not a git repository, so there is nothing to compare.")); return; }
+    if (c.branch) where.append(el("span", "branch", c.branch));
+    if (!c.files.length) { box.append(el("p", "fine", "No changes against the last commit.")); return; }
+    box.append(el("p", "fine", `${c.files.length} file${c.files.length === 1 ? "" : "s"} changed`));
+    const list = el("div", "flist");
+    for (const f of c.files.slice(0, 200)) {
+      const r = el("div");
+      r.append(el("span", "st", f.state.trim() || "M"), el("span", null, f.path));
+      list.append(r);
+    }
+    const open = el("button", "btn", "Review the diff");
+    open.type = "button";
+    open.addEventListener("click", showChanges);
+    box.append(list, open);
+  }
+
+  function showChanges() {
+    const c = lastChanges;
+    const body = $("changesBody");
+    body.replaceChildren();
+    const s = S.sessions.find((x) => x.id === S.current);
+    $("changesWhere").textContent = s ? `${tilde(s.repo)}${c && c.branch ? ` · against HEAD of ${c.branch}` : ""}` : "";
+    if (!c || !c.diff) {
+      body.append(el("p", "fine", "No tracked changes to show. New files appear in the list once git tracks them."));
+    } else {
+      const pre = el("div", "diff");
+      for (const line of c.diff.split("\n").slice(0, 20000)) {
+        const cls = line.startsWith("diff --git") ? "f" : line.startsWith("@@") ? "h"
+          : line.startsWith("+") && !line.startsWith("+++") ? "a" : line.startsWith("-") && !line.startsWith("---") ? "d" : "";
+        pre.append(el("div", cls, line || " "));
+      }
+      body.append(pre);
+    }
+    body.append(el("p", "fine", "Read-only. Ask gnoc to commit or revert, and it will ask you before it does."));
+    show("changes");
+  }
+
+  async function showSettings() {
+    show("settings");
+    let st;
+    try { st = await api("GET", "/api/settings"); } catch { return; }
+    $("permFile").textContent = tilde(st.file || "~/.gnoc/permissions.json");
+    const box = $("permTable");
+    box.replaceChildren();
+    const rows = [...(st.allow || []).map((r) => ["Allow", "allow", r]), ...(st.deny || []).map((r) => ["Never", "deny", r])];
+    if (!rows.length) { box.append(el("p", "lead", "No standing rules yet, so gnoc asks before every action that changes something.")); return; }
+    const t = el("table");
+    const head = el("tr");
+    for (const h of ["Rule", "Does", "Where"]) head.append(el("th", null, h));
+    const thead = el("thead"); thead.append(head);
+    const tb = el("tbody");
+    for (const [label, cls, r] of rows) {
+      const tr = el("tr");
+      tr.append(el("td", "mono", r.rule), el("td", cls, label), el("td", null, r.repo ? tilde(r.repo) : "Every repo"));
+      tb.append(tr);
+    }
+    t.append(thead, tb);
+    box.append(t);
+  }
+
+  // ------------------------------------------------------------------ actions
+  // What the New session box will do, asked of the server as the person types (it alone knows what is on disk and
+  // where Downloads is), and said before Start is pressed. Nothing is created until Start.
+  let whereSeq = 0;
+  let whereTimer = 0;
+  function updateWhere() {
+    clearTimeout(whereTimer);
+    whereTimer = setTimeout(previewFolder, 150);
+  }
+  function showPlan(typed, r) {
+    S.plan = { typed, action: r.action, path: r.path || "" };
+    $("newGo").textContent = r.action === "ask" ? "Create folder and start" : "Start";
+    $("newError").textContent = "";
+    const where = $("newWhere");
+    where.textContent = r.action === "open" ? `Opens ${pretty(r.path)}`
+      : r.action === "make" ? `New folder: ${pretty(r.path)}`
+        : r.action === "ask" ? `${pretty(r.path)} does not exist yet. Start creates it.`
+          : r.error || "";
+    where.classList.toggle("bad", r.action === "error");
+  }
+  const expandHome = (v) => (v.startsWith("~") && S.home ? S.home + v.slice(1) : v);
+  async function previewFolder() {
+    const typed = $("repoPath").value.trim();
+    const seq = ++whereSeq;
+    let r;
+    try { r = await api("GET", `/api/folder?path=${encodeURIComponent(expandHome(typed))}`); } catch { return; }
+    if (seq === whereSeq) showPlan(typed, r);    // an older answer arriving late is dropped
+  }
+
+  // ------------------------------------------------------------------ the folder picker
+  // Folders only, listed by the server (GET /api/browse, read only). Click a folder to go in, double-click it (or
+  // "Use this folder") to pick it, or make a new one where you are.
+  let browseSeq = 0;
+  async function browseTo(path) {
+    const seq = ++browseSeq;
+    let r;
+    try { r = await api("GET", `/api/browse?path=${encodeURIComponent(expandHome(path || ""))}`); } catch { return; }
+    if (seq !== browseSeq) return;   // a later click asked for another folder: an older answer arriving late is dropped
+    S.browse = r;
+    const places = $("places");
+    places.replaceChildren();
+    for (const pl of r.places || []) {
+      const b = el("button", "chip", pl.name);
+      b.type = "button";
+      b.title = pretty(pl.path);
+      b.addEventListener("click", () => browseTo(pl.path));
+      places.append(b);
+    }
+    for (const repo of [...new Set(S.sessions.map((x) => x.repo))].slice(0, 3)) {
+      const b = el("button", "chip", base(repo));
+      b.type = "button";
+      b.title = `Recent: ${pretty(repo)}`;
+      b.addEventListener("click", () => browseTo(repo));
+      places.append(b);
+    }
+    const crumbs = $("crumbs");
+    crumbs.replaceChildren();
+    const list = $("dirs");
+    list.replaceChildren();
+    if (r.error) {
+      $("browseNote").textContent = r.error;
+      $("useHere").disabled = $("newHere").disabled = true;
+      return;
+    }
+    (r.crumbs || []).forEach((c, i) => {
+      if (i > 0 && r.crumbs[i - 1].name !== "/") crumbs.append(el("span", "sep", "›"));
+      const b = el("button", null, c.name);
+      b.type = "button";
+      b.addEventListener("click", () => browseTo(c.path));
+      crumbs.append(b);
+    });
+    if (r.parent) {
+      const up = el("li", null);
+      const b = el("button", null);
+      b.type = "button";
+      b.append(el("span", "name", ".. (up one folder)"));
+      b.addEventListener("click", () => browseTo(r.parent));
+      up.append(b);
+      list.append(up);
+    }
+    for (const d of r.dirs) {
+      // Two buttons, never a double-click: a first click would already open the folder and redraw the list, and the
+      // second would land on whatever row is under the mouse then.
+      const li = el("li", null);
+      const full = `${r.path.replace(/\/+$/, "")}/${d.name}`;
+      const open = el("button", "open");
+      open.type = "button";
+      open.append(el("span", "name", d.name));
+      if (d.git) open.append(el("span", "tag", "git"));
+      open.addEventListener("click", () => browseTo(full));
+      const use = el("button", d.git ? "use repo" : "use", "Use");
+      use.type = "button";
+      use.setAttribute("aria-label", `Use ${d.name}`);
+      use.disabled = !r.selectable;
+      use.addEventListener("click", () => useFolder(full));
+      li.append(open, use);
+      list.append(li);
+    }
+    if (!r.dirs.length) list.append(el("li", "empty", "No folders here."));
+    $("browseNote").textContent = !r.selectable ? "gnoc code does not open system folders. Pick a folder inside one."
+      : r.more ? "Showing the first 500 folders." : "";
+    $("useHere").disabled = $("newHere").disabled = !r.selectable;
+    $("useHere").textContent = r.git ? "Use this repo" : "Use this folder";
+    $("newHereRow").hidden = true;
+  }
+
+  function showBrowser(open) {
+    $("browser").hidden = !open;
+    $("browseBtn").setAttribute("aria-expanded", String(open));
+    $("newDialog").classList.toggle("wide", open);
+    $("newRecent").hidden = open || !S.recentCount;    // the picker shows the recent folders itself
+    if (open) {
+      const v = $("repoPath").value.trim();
+      browseTo(v && !isNameOnly(v) ? v : "");
+    }
+  }
+  const isNameOnly = (v) => !/[\/\\]/.test(v) && !v.startsWith("~") && !/^[A-Za-z]:/.test(v);
+
+  function useFolder(path) {
+    $("repoPath").value = tilde(path);
+    showBrowser(false);
+    updateWhere();
+    $("newGo").focus();
+  }
+
+  async function startSession(body) {
+    const s = await api("POST", "/api/sessions", body);
+    $("newDialog").close();
+    await refreshState();
+    openSession(s.id);
+  }
+
+  function newSessionDialog() {
+    const d = $("newDialog");
+    $("newError").textContent = "";
+    $("newGo").textContent = "Start";
+    $("newWhere").textContent = "";
+    S.plan = null;
+    $("repoPath").value = "";
+    showBrowser(false);
+    $("newHereName").value = "";
+    const recent = [...new Set(S.sessions.map((s) => s.repo))].slice(0, 4);
+    const box = $("newRecent");
+    box.replaceChildren(el("span", "fine", "Recent"));
+    for (const repo of recent) {
+      const b = el("button", "chip", pretty(repo));
+      b.type = "button";
+      b.title = repo;
+      b.addEventListener("click", () => { $("repoPath").value = tilde(repo); updateWhere(); $("repoPath").focus(); });
+      box.append(b);
+    }
+    S.recentCount = recent.length;
+    box.hidden = recent.length === 0;
+    updateWhere();
+    d.showModal();
+    $("repoPath").focus();
+  }
+
+  async function send() {
+    const input = $("input");
+    const text = input.value;
+    if (!text.trim() || !S.current) return;
+    $("sendBtn").disabled = true;
+    try {
+      await api("POST", `/api/sessions/${S.current}/message`, { text });
+      input.value = "";
+      S.status = "working";
+      S.turnStarted = Date.now() / 1000;
+      updateStatus();
+      refreshState();
+    } catch (e) {
+      append(lineNode(e.message, true));
+      $("sendBtn").disabled = false;
+    }
+  }
+
+  function wire() {
+    $("newSession").addEventListener("click", newSessionDialog);
+    $("newSession2").addEventListener("click", newSessionDialog);
+    $("newCancel").addEventListener("click", () => $("newDialog").close());
+    $("repoPath").addEventListener("input", updateWhere);
+    $("browseBtn").addEventListener("click", () => showBrowser($("browser").hidden));
+    $("useHere").addEventListener("click", () => { if (S.browse && S.browse.path) useFolder(S.browse.path); });
+    $("newHere").addEventListener("click", () => {
+      $("newHereRow").hidden = false;
+      $("newHereName").focus();
+    });
+    const createHere = async () => {
+      const name = $("newHereName").value.trim();
+      if (!name || !S.browse || !S.browse.path) return;
+      $("newHereGo").disabled = true;
+      try {   // the person typed a name for a new folder and pressed Create: that is the yes
+        await startSession({ repo: `${S.browse.path.replace(/\/+$/, "")}/${name}`, create: true });
+      } catch (err) { $("newError").textContent = err.message; }
+      finally { $("newHereGo").disabled = false; }
+    };
+    $("newHereGo").addEventListener("click", createHere);
+    $("newHereName").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { e.preventDefault(); createHere(); }
+    });
+    $("newForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const go = e.target.querySelector("button[type=submit]");
+      if (go.disabled) return;
+      go.disabled = true;
+      const typed = $("repoPath").value.trim();
+      const body = { repo: expandHome(typed) };
+      // "Create folder and start" was on the button for exactly this text: the person saw the path and said yes
+      if (S.plan && S.plan.typed === typed && S.plan.action === "ask") body.create = true;
+      try {
+        await startSession(body);
+      } catch (err) {
+        if (err.data && err.data.missing && !body.create) {
+          showPlan(typed, { action: "ask", path: err.data.missing });   // Start came before the preview did
+        } else {
+          $("newError").textContent = err.message;
+        }
+      } finally { go.disabled = false; }
+    });
+    $("composer").addEventListener("submit", (e) => { e.preventDefault(); send(); });
+    $("input").addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
+    });
+    $("stopBtn").addEventListener("click", () => api("POST", `/api/sessions/${S.current}/interrupt`, {}).catch(() => {}));
+    for (const b of document.querySelectorAll(".mode")) b.addEventListener("click", () => setMode(b.dataset.mode));
+    for (const t of document.querySelectorAll(".tab")) {
+      t.addEventListener("click", () => {
+        S.tab = t.dataset.tab;
+        for (const x of document.querySelectorAll(".tab")) x.setAttribute("aria-selected", String(x === t));
+        $("tabChanges").hidden = S.tab !== "changes";
+        $("tabInfo").hidden = S.tab !== "info";
+      });
+    }
+    $("changesBack").addEventListener("click", () => show(S.current ? "session" : "empty"));
+    $("settingsBack").addEventListener("click", () => show(S.current ? "session" : "empty"));
+    $("openSettings").addEventListener("click", showSettings);
+  }
+
+  async function boot() {
+    try { await signIn(); } catch { return; }
+    try { await api("GET", "/api/state"); } catch { return; }
+    $("app").hidden = false;
+    wire();
+    await refreshState();
+    if (S.sessions.length) openSession(S.sessions[0].id); else show("empty");
+    setInterval(refreshState, 5000);
+  }
+  boot();
+})();

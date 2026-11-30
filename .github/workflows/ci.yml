@@ -76,5 +76,23 @@ jobs:
             if ($errs.Count) { throw "$f does not parse on PowerShell $($PSVersionTable.PSVersion): $($errs[0].Message)" }
           }
           "parsed on PowerShell $($PSVersionTable.PSVersion)"
-          $url = (wsl.exe --exec bash -lc '$HOME/.local/bin/gnoc-code url --no-start') -join ''
-          "url --no-start exit code: $LASTEXITCODE"
+      - name: the server starts inside WSL and answers Windows
+        shell: powershell
+        run: |
+          # as the launcher starts it: under a wsl.exe of its own, which is what keeps the distribution running
+          $p = Start-Process -FilePath 'wsl.exe' -WindowStyle Hidden -PassThru -ArgumentList '--exec bash -lc "exec $HOME/.local/bin/gnoc-code serve --no-open --idle-exit 120"'
+          $url = $null
+          for ($i = 0; $i -lt 60 -and -not $url; $i++) {
+            Start-Sleep -Milliseconds 500
+            $out = @(wsl.exe --exec bash -lc '$HOME/.local/bin/gnoc-code url --no-start')
+            $url = $out | Where-Object { $_ -match '^http://127\.0\.0\.1:\d+/#t=[A-Za-z0-9_-]+$' } | Select-Object -First 1
+          }
+          if (-not $url) { throw 'the server did not start inside WSL' }
+          $port = ([uri]$url).Port
+          $health = Invoke-RestMethod -Uri "http://127.0.0.1:$port/api/health" -UseBasicParsing
+          "Windows reached the server inside WSL: gnoc code $($health.version) on port $port"
+          if ($health.app -ne 'gnoc-code') { throw 'that is not gnoc code answering' }
+          $page = Invoke-WebRequest -Uri "http://127.0.0.1:$port/" -UseBasicParsing
+          if ($page.StatusCode -ne 200 -or $page.Content -notmatch 'gnoc code') { throw 'the window page did not load' }
+          Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+          exit 0

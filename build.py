@@ -222,10 +222,26 @@ def _crlf(text):
     return text.replace("\r\n", "\n").replace("\n", "\r\n").encode("utf-8")
 
 
-def build_windows(tarball):
-    name = f"gnoc-code-{VERSION}-windows.zip"
+def find_makensis():
+    """makensis (NSIS 3), which builds the Windows setup program: MAKENSIS, the PATH, or a copy unpacked for one
+    user in ~/.local/opt/nsis (the nsis and nsis-common packages, extracted with dpkg -x; no root needed).
+    Returns (program, NSISDIR or None), or None when there is none."""
+    explicit = os.environ.get("MAKENSIS")
+    if explicit and os.path.isfile(explicit):
+        return explicit, os.environ.get("NSISDIR")
+    exe = shutil.which("makensis")
+    if exe:
+        return exe, os.environ.get("NSISDIR")
+    local = os.path.expanduser("~/.local/opt/nsis")
+    exe = os.path.join(local, "usr", "bin", "makensis")
+    if os.path.isfile(exe):
+        return exe, os.path.join(local, "usr", "share", "nsis")
+    return None
+
+
+def windows_payload(tarball):
+    """The files both Windows installers carry: (name, bytes), sorted."""
     win = os.path.join(ROOT, "windows")
-    top = f"gnoc-code-{VERSION}-windows"
     readme = (f"gnoc code {VERSION} for Windows 10 and 11\n\n"
               "1. Right-click the zip and choose Extract All (if you have not already).\n"
               "2. Double-click \"Install gnoc code.cmd\" in the extracted folder.\n"
@@ -234,19 +250,57 @@ def build_windows(tarball):
               "offers to install it with Ubuntu; Windows then needs a restart, and you run the installer again.\n\n"
               "Uninstall: Settings > Apps > gnoc code > Uninstall.\n"
               "README.md has everything else, including how gnoc code keeps you safe.\n")
-    items = [
+    return sorted([
         ("Install gnoc code.cmd", _crlf(install_cmd())),
         ("install-windows.ps1", _crlf(open(os.path.join(win, "install-windows.ps1")).read())),
         ("gnoc-code.ps1", _crlf(open(os.path.join(win, "gnoc-code.ps1")).read())),
         ("uninstall-windows.ps1", _crlf(open(os.path.join(win, "uninstall-windows.ps1")).read())),
         ("install-in-wsl.sh", open(os.path.join(win, "install-in-wsl.sh"), "rb").read()),   # runs in Linux: LF
+        ("prepare-wsl.sh", open(os.path.join(win, "prepare-wsl.sh"), "rb").read()),         # runs in Linux: LF
         ("gnoc-code.ico", open(os.path.join(ROOT, "web", "owl.ico"), "rb").read()),
         ("VERSION", (VERSION + "\n").encode()),
         ("LICENSE.txt", _crlf(open(os.path.join(ROOT, "LICENSE")).read())),
         ("README-Windows.txt", _crlf(readme)),
         ("README.md", open(os.path.join(ROOT, "README.md"), "rb").read()),
         (tarball, open(os.path.join(DIST, tarball), "rb").read()),
-    ]
+    ])
+
+
+def build_setup(tarball):
+    """gnoc-code-<version>-windows-setup.exe: one file, double-click. The same payload as the zip, run by an
+    NSIS program (windows/setup.nsi) that shows no console. Skipped, with a line saying so, where makensis is
+    not installed: the other packages do not depend on it."""
+    found = find_makensis()
+    if not found:
+        print("no makensis: gnoc-code-setup.exe was NOT built (apt install nsis, or see find_makensis in build.py)",
+              file=sys.stderr)
+        return None
+    makensis, nsisdir = found
+    name = f"gnoc-code-{VERSION}-windows-setup.exe"
+    with tempfile.TemporaryDirectory() as tmp:
+        payload = os.path.join(tmp, "payload")
+        os.makedirs(payload)
+        for fname, blob in windows_payload(tarball):
+            p = os.path.join(payload, fname)
+            with open(p, "wb") as fh:
+                fh.write(blob)
+            os.utime(p, (EPOCH, EPOCH))          # the files' times go into the installer: fixed, like the rest
+        os.utime(payload, (EPOCH, EPOCH))
+        env = dict(os.environ, SOURCE_DATE_EPOCH=str(EPOCH), TZ="UTC", LC_ALL="C")
+        if nsisdir:
+            env["NSISDIR"] = nsisdir
+        done = subprocess.run([makensis, "-V2", "-NOCD", f"-DVERSION={VERSION}", f"-DPAYLOAD={payload}",
+                               f"-DOUTFILE={os.path.join(DIST, name)}", os.path.join(ROOT, "windows", "setup.nsi")],
+                              env=env, cwd=tmp, capture_output=True, text=True)
+        if done.returncode != 0:
+            sys.exit("makensis failed:\n" + done.stdout[-3000:] + done.stderr[-2000:])
+    return name
+
+
+def build_windows(tarball):
+    name = f"gnoc-code-{VERSION}-windows.zip"
+    top = f"gnoc-code-{VERSION}-windows"
+    items = windows_payload(tarball)
     stamp = time.gmtime(EPOCH)[:6]
     with zipfile.ZipFile(os.path.join(DIST, name), "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         for fname, blob in sorted(items):
@@ -321,10 +375,14 @@ def main():
     deb = build_deb(files)
     win = build_windows(tarball)
     portable = build_portable(files)
+    setup = build_setup(tarball)
     manifest = {"name": "gnoc-code", "version": VERSION, "built": time.strftime("%Y-%m-%d", time.gmtime(EPOCH)),
                 "files": {}}
     sums = []
-    for kind, fname in (("linux", tarball), ("deb", deb), ("windows", win), ("windows-portable", portable)):
+    packages = [("linux", tarball), ("deb", deb), ("windows", win), ("windows-portable", portable)]
+    if setup:
+        packages.append(("windows-setup", setup))
+    for kind, fname in packages:
         blob = open(os.path.join(DIST, fname), "rb").read()
         digest = hashlib.sha256(blob).hexdigest()
         manifest["files"][kind] = {"file": fname, "bytes": len(blob), "sha256": digest}

@@ -66,7 +66,8 @@ class WindowsScripts(unittest.TestCase):
     def test_ascii_only(self):
         # Windows PowerShell 5.1 reads a BOM-less file as the ANSI code page: a UTF-8 dash or quote becomes a
         # different character, and a curly quote is a string delimiter to it.
-        for name in PS1 + ["Install gnoc code.cmd", "gnoc code portable.cmd", "install-in-wsl.sh"]:
+        for name in PS1 + ["Install gnoc code.cmd", "gnoc code portable.cmd", "install-in-wsl.sh", "prepare-wsl.sh",
+                           "setup.nsi"]:
             open(os.path.join(WIN, name), "rb").read().decode("ascii")
 
     def test_brackets_and_quotes_balance(self):
@@ -83,7 +84,7 @@ class WindowsScripts(unittest.TestCase):
     def test_every_wsl_call_names_the_distribution(self):
         for ln in code_lines(read("install-windows.ps1")):
             if "wsl.exe" in ln and "--exec" in ln:
-                self.assertRegex(ln, r"wsl\.exe -d \$(distro|d) --exec", ln)
+                self.assertRegex(ln, r"wsl\.exe -d \$(distro|d) (-u root )?--exec", ln)
         for ln in code_lines(read("gnoc-code.ps1")) + code_lines(read("uninstall-windows.ps1")):
             if re.search(r"(&|\{) *wsl\.exe .*--exec", ln):
                 self.assertIn("@wslArgs", ln, ln)
@@ -149,6 +150,25 @@ class WindowsScripts(unittest.TestCase):
         ps = read("gnoc-code.ps1")
         self.assertRegex(ps, r"if \(-not \$url\) \{ Start-Sleep -Milliseconds 500; \$url = Url -Loud \}\s+if \(-not \$url\) \{")
         self.assertNotIn("$null = Url -Loud", ps)
+
+    def test_unattended_install_asks_nothing_and_says_what_happened_by_its_exit_code(self):
+        """What gnoc-code-setup.exe runs. A Read-Host there would hang a window nobody can see."""
+        ps = read("install-windows.ps1")
+        self.assertIn("[switch]$Unattended", ps)
+        self.assertIn("if ($Yes -or $Unattended) {", ps)
+        self.assertIn("if (-not $FromCmd -and -not $Unattended) { Read-Host", ps)
+        self.assertEqual(ps.count("Read-Host"), 2, "a new question was added: make sure -Unattended skips it")
+        self.assertIn("if ($Unattended) { Finish 10 }", ps)
+        self.assertIn("Finish 11", ps)
+        self.assertIn("gnoc-code setup --yes", ps)
+        # root is used for exactly one thing: the Linux packages the first run would ask a password for
+        root_calls = [ln for ln in code_lines(ps) if "-u root" in ln]
+        self.assertEqual(len(root_calls), 1, root_calls)
+        self.assertIn("--exec sh $wslPrepare", root_calls[0])
+        sh = read("prepare-wsl.sh")
+        self.assertIn("apt-get install -y -qq $need", sh)
+        self.assertNotIn("curl |", sh)
+        self.assertNotIn("\r", sh)
 
     def test_installer_never_closes_silently(self):
         ps = read("install-windows.ps1")

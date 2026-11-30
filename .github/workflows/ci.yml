@@ -17,6 +17,8 @@ jobs:
         with: {python-version: "${{ matrix.python }}"}
       - name: gnoc chat's own pinned requirements (for the engine tests)
         run: python -m pip install --require-hashes -r greynoc/gnoc-chat/requirements.txt
+      - name: NSIS, for the Windows setup program
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq nsis
       - name: tools
         # playwright drives the runner's own Google Chrome in tests/test_gui.py (no browser download): without it
         # the two window tests are skipped
@@ -27,3 +29,52 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: matrix.python == '3.12'
         with: {name: packages, path: gnoc-code/dist/}
+
+  windows:
+    # The Windows setup program, built on Linux above, run for real: Windows Server with WSL and an Ubuntu
+    # distribution. This is the only place the Windows scripts run on Windows itself.
+    needs: test
+    runs-on: windows-2022
+    steps:
+      - uses: actions/download-artifact@v4
+        with: {name: packages, path: dist}
+      - uses: Vampire/setup-wsl@v5
+        with: {distribution: Ubuntu-24.04}
+      - name: run gnoc-code-setup.exe, unattended
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem dist -Filter 'gnoc-code-*-windows-setup.exe' | Select-Object -First 1
+          if (-not $exe) { throw 'no setup program in the build' }
+          $p = Start-Process -FilePath $exe.FullName -ArgumentList '/S' -Wait -PassThru
+          $log = Join-Path $env:LOCALAPPDATA 'Programs\gnoc-code\setup\install-log.txt'
+          if (Test-Path $log) { Get-Content $log }
+          "setup exit code: $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { throw "setup failed with $($p.ExitCode)" }
+      - name: what it installed
+        shell: pwsh
+        run: |
+          $dest = Join-Path $env:LOCALAPPDATA 'Programs\gnoc-code'
+          foreach ($f in 'gnoc-code.ps1', 'uninstall-windows.ps1', 'gnoc-code.ico', 'distro.txt') {
+            if (-not (Test-Path (Join-Path $dest $f))) { throw "$f is missing from $dest" }
+          }
+          "distro: $(Get-Content (Join-Path $dest 'distro.txt'))"
+          $lnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'gnoc code.lnk'
+          if (-not (Test-Path $lnk)) { throw 'no Start menu entry' }
+          $key = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\gnoc-code'
+          "installed version: $($key.DisplayVersion)"
+          $v = (wsl.exe --exec bash -lc '$HOME/.local/bin/gnoc-code version') -join ''
+          "gnoc code inside WSL: $v"
+          if ($v.Trim() -ne $key.DisplayVersion) { throw 'gnoc code inside WSL is not the version that was installed' }
+          wsl.exe --exec bash -lc '$HOME/.local/bin/gnoc-code doctor; true'
+      - name: the launcher's own checks pass on Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          $dest = Join-Path $env:LOCALAPPDATA 'Programs\gnoc-code'
+          $errs = $null; $tokens = $null
+          foreach ($f in 'gnoc-code.ps1', 'uninstall-windows.ps1', 'setup\install-windows.ps1') {
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path $dest $f), [ref]$tokens, [ref]$errs)
+            if ($errs.Count) { throw "$f does not parse on PowerShell $($PSVersionTable.PSVersion): $($errs[0].Message)" }
+          }
+          "parsed on PowerShell $($PSVersionTable.PSVersion)"
+          $url = (wsl.exe --exec bash -lc '$HOME/.local/bin/gnoc-code url --no-start') -join ''
+          "url --no-start exit code: $LASTEXITCODE"

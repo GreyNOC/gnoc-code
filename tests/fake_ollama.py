@@ -25,7 +25,11 @@ class H(BaseHTTPRequestHandler):
             last_user = max([i for i, m in enumerate(allm) if m.get("role") == "user"] or [0])
             msgs = allm[last_user:]          # this turn only: earlier turns' tool calls must not count
             used = any(m.get("role") == "tool" for m in msgs)
-            if "write outside" in json.dumps(msgs) and not used:
+            import re
+            at = re.search(r"write the file at (\S+)", " ".join(str(m.get("content") or "") for m in msgs if m.get("role") == "user"))
+            if at and not used:
+                msg = {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "write_file", "arguments": {"path": at.group(1), "content": "x\n"}}}]}
+            elif "write outside" in json.dumps(msgs) and not used:
                 msg = {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "write_file", "arguments": {"path": "../outside.txt", "content": "x\n"}}}]}
             elif "write a file" in json.dumps(msgs) and not used:
                 msg = {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "write_file", "arguments": {"path": "hello.txt", "content": "hi\n"}}}]}

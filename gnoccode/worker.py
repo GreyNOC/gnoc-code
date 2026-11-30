@@ -10,14 +10,24 @@ every gate gnoc chat has (approval engine, deny rules, scope gate, secret redact
 runs exactly as it does there. This file adds no gate of its own and removes none; it only carries the user's
 yes or no to the remote-approver hook, and a yes reaches the engine only as the literal True.
 
+Slash commands (0.2.0) go through gnoc chat's own handle_slash, the function its terminal calls, after the allow
+list in slash.py: the commands that widen what the agent may do without asking are refused here before gnoc chat
+sees them, and gnoc chat's typed-line check (agent._typed_line, which this file never sets) refuses them again.
+A command runs under the same guard a turn does: auto mode off, the remote approver bound, skip-perms off after.
+
 Protocol, one JSON object per line:
-  in  (supervisor -> worker): {"t":"turn","id":..,"text":..}  {"t":"answer","id":..,"yes":bool}
-                              {"t":"interrupt"}  {"t":"mode","mode":"ask"|"edits"}  {"t":"shutdown"}
-  out (worker -> supervisor): ready, turn_start, progress, approval, approval_done, answer, turn_end, error
+  in  (supervisor -> worker): {"t":"turn","id":..,"text":..}  {"t":"command","id":..,"text":"/..."}
+                              {"t":"answer","id":..,"yes":bool}  {"t":"interrupt"}
+                              {"t":"mode","mode":"ask"|"edits"}  {"t":"shutdown"}
+  out (worker -> supervisor): ready, turn_start, progress, approval, approval_done, answer, output, status,
+                              turn_end, error
 Every string that leaves this process goes through gnoc_secrets.redact first.
 """
+import contextlib
+import importlib.util
 import json
 import os
+import re
 import secrets
 import sys
 import threading
@@ -26,9 +36,30 @@ import time
 APPROVAL_TIMEOUT_S = 300.0          # the gateway's default; an unanswered prompt is a no
 MAX_LINE = 1 << 20                  # a command line larger than this is dropped, never parsed
 MAX_TEXT = 32_000                   # characters in one message
-CAPTURE_KEEP = 4_000_000            # see _install_capture
+CAPTURE_KEEP = 1_000_000            # characters of a command's own output kept for its result
+OUTPUT_MAX = 200_000                # characters of one command's output shown in the window
+PLAN_STEPS_MAX = 60
 AUTO_EDIT_TOOLS = frozenset({"edit_file", "write_file"})
 MODES = frozenset({"ask", "edits"})
+# Commands whose result is a model's answer (they run turns): the answer is shown as one, like a message's.
+TURN_COMMANDS = frozenset({"work", "deep", "plan", "hunt", "goal"})
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|\x1b[@-Z\\-_]")
+_CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def _load_slash():
+    """slash.py, loaded by its path: this file runs as a script under -I, so its folder is not on the import path
+    (and must not be: gnoc chat has modules of its own named paths and cli)."""
+    spec = importlib.util.spec_from_file_location(
+        "gnoccode_slash", os.path.join(os.path.dirname(os.path.abspath(__file__)), "slash.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def clean(text):
+    """Terminal text as plain text: colour codes and control characters out."""
+    return _CTRL.sub("", _ANSI.sub("", str(text or "")))
 
 
 class Pipe:
@@ -39,11 +70,18 @@ class Pipe:
         self._out = os.fdopen(fd_out, "wb", buffering=0)
         self._lock = threading.Lock()
         self.redact = lambda s: s
+        self.scrub = ()          # an API key typed into the command that is running: never echoed back
+
+    def _safe(self, v):
+        v = self.redact(v)
+        for secret in self.scrub:
+            v = v.replace(secret, "••••")
+        return v
 
     def emit(self, kind, **fields):
         row = {"t": kind, "ts": round(time.time(), 3)}
         for k, v in fields.items():
-            row[k] = self.redact(v) if isinstance(v, str) else v
+            row[k] = self._safe(v) if isinstance(v, str) else v
         data = (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
         with self._lock:
             try:
@@ -81,27 +119,100 @@ def _isolate_stdio():
 
 
 def _install_capture(runner):
-    """AgentRunner's capture hands on_progress the tail of everything written, cut at 8000 characters, which is
-    right for a chat message and wrong here: the GUI shows the whole turn and needs each new piece exactly once.
-    With the tail kept long enough, the new piece is the text after what was already sent. Set on the class,
-    in this process only, which runs nothing but this one session."""
-    runner._Capture.KEEP = CAPTURE_KEEP
+    """AgentRunner's capture hands on_progress the TAIL of everything written (the last 8000 characters), which is
+    right for a chat message and wrong here: the window shows the whole turn and needs each new piece exactly once.
+    0.1 kept a 4,000,000-character tail and sent what was past the last length it saw, so output beyond that was
+    silently dropped (the tail stopped growing) and every write copied the whole tail. This capture hands on the
+    new piece itself and keeps only a bounded tail for a command's result. Set on the module, in this process only,
+    which runs nothing but this one session."""
+    import io
+
+    class _Pieces(io.TextIOBase):
+        KEEP = CAPTURE_KEEP
+
+        def __init__(self, on_progress):
+            super().__init__()
+            self.on_progress = on_progress
+            self._parts, self._size = [], 0
+            self._lock = threading.Lock()
+
+        def writable(self):
+            return True
+
+        @property
+        def text(self):
+            with self._lock:
+                return "".join(self._parts)
+
+        def write(self, s):
+            s = str(s)
+            if not s:
+                return 0
+            with self._lock:
+                self._parts.append(s)
+                self._size += len(s)
+                while self._size > self.KEEP and len(self._parts) > 1:
+                    self._size -= len(self._parts.pop(0))
+            if self.on_progress is not None:
+                with contextlib.suppress(Exception):   # a broken progress callback must not break the turn
+                    self.on_progress(s)
+            return len(s)
+
+        def flush(self):
+            return None
+
+    runner._Capture = _Pieces
 
 
-def _inside(path, root):
+def _watch_tool_args(G, box):
+    """Keep the arguments of the tool call that is being asked about, for the approver. gnoc chat hands an
+    approver only a display string (the path, a line break, the first rows of the diff, cut at 1500 characters),
+    and a decision cannot rest on that: a path can hold a line break of its own, or be long enough that the cut
+    lands inside it. gnoc chat's own _approve gets the real arguments, and every caller reaches it through the
+    facade, so it is wrapped here, in this process only, to note them for the length of the question."""
+    original = G._approve
+
+    def watched(name, args, *rest, **kw):
+        box.call = (str(name), dict(args) if isinstance(args, dict) else {})
+        try:
+            return original(name, args, *rest, **kw)
+        finally:
+            box.call = None
+
+    G._approve = watched
+
+
+def _edit_target(G, first, repo):
+    """The file an edit_file / write_file request would really touch, when that file is inside the session
+    folder; else None. gnoc chat resolves the path its own way (it expands ~, reads 'home/...' and 'tmp/...' as
+    absolute paths that lost their slash, and also reaches its workspace and ~/Downloads), so the question is put
+    to gnoc chat's own resolver and the answer is then held to this folder. 0.1 joined the text onto the folder
+    itself, so '~/Downloads/other-project/x' looked inside the folder while gnoc chat wrote to the other project."""
+    if not isinstance(first, str) or not first or len(first) > 4096 or _CTRL.search(first) or "\n" in first \
+            or "\r" in first or "\t" in first:
+        return None      # no path, or one with a control character in it: ask
     try:
-        p = os.path.realpath(os.path.join(root, path))
-    except (TypeError, ValueError):
-        return False
-    root = os.path.realpath(root)
-    return p == root or p.startswith(root + os.sep)
+        real = G._inside_ws(first)
+    except Exception:  # noqa: BLE001 - no resolver, or it failed: ask
+        return None
+    if not isinstance(real, str) or not real:
+        return None
+    real = os.path.realpath(real)
+    root = os.path.realpath(repo)
+    return real if real == root or real.startswith(root + os.sep) else None
 
 
 class Session:
-    def __init__(self, pipe, G, runner_mod, repo):
+    def __init__(self, pipe, G, runner_mod, repo, slash=None):
         self.pipe = pipe
         self.G = G
         self.repo = repo
+        self.runner_mod = runner_mod
+        self.slash = slash
+        self.box = threading.local()         # the tool call being asked about, per thread
+        self.stopped = False                 # Stop was pressed for the message that is running
+        with contextlib.suppress(Exception):   # no _approve to watch: auto-accept then always asks
+            _watch_tool_args(G, self.box)
         self.mode = "ask"
         self.pending = {}            # approval id -> [threading.Event, answer]
         self.plock = threading.Lock()
@@ -128,8 +239,11 @@ class Session:
     # ------------------------------------------------------------------ approvals
     def approver(self, name, detail):
         name, detail = str(name), str(detail)
-        first = detail.strip().splitlines()[0].strip() if detail.strip() else ""
-        if self.mode == "edits" and name in AUTO_EDIT_TOOLS and first and _inside(first, self.repo):
+        # Auto-accept edits is decided from the call's real path argument (see _watch_tool_args), never from the
+        # text shown. With no noted call (a gnoc chat that does not ask through _approve), it asks.
+        call = getattr(self.box, "call", None)
+        path = call[1].get("path") if call and call[0] == name else None
+        if self.mode == "edits" and name in AUTO_EDIT_TOOLS and _edit_target(self.G, path, self.repo):
             self.pipe.emit("approval_auto", tool=name, detail=detail[:1500])
             return True
         aid = secrets.token_hex(6)
@@ -159,27 +273,139 @@ class Session:
                 slot[0].set()
 
     # ------------------------------------------------------------------ turns
+    @contextlib.contextmanager
+    def guarded(self, typed, tid):
+        """What AgentRunner.turn sets before a turn and puts back after it, for the work this file starts itself
+        (a slash command, a plan-mode request, a goal picking itself back up). Same rules: never with skip-perms,
+        auto mode off before and after, the remote approver bound for exactly this long."""
+        G, a = self.G, self.runner.agent
+        if G.SKIP_PERMS[0]:
+            raise RuntimeError("refused: skip-perms is on in this process, and gnoc code never runs without "
+                               "approvals")
+        a.s["auto"] = False
+        a.ctx.remote_denied = self.runner.denied
+        a.ctx.remote_approver = self.approver
+        if typed is not None:
+            a.s["_typed"] = typed
+        cap = self.runner_mod._Capture(self._progress(tid))
+        try:
+            with contextlib.redirect_stdout(cap), contextlib.redirect_stderr(cap):
+                yield cap
+        finally:
+            a.ctx.remote_approver = None
+            a.s["auto"] = False
+            G.SKIP_PERMS[0] = False     # nothing a command did may leave it on for the next turn
+
+    def _last_answer(self, since=0):
+        hist = self.runner.agent.s.get("history") or []
+        for m in reversed(hist[since:] if since <= len(hist) else hist):
+            if isinstance(m, dict) and m.get("role") == "assistant" and str(m.get("content") or "").strip():
+                return str(m["content"]).strip()
+        return ""
+
+    def status(self):
+        """What the window shows beside the conversation: the model, how full the context is, the plan. Each
+        part is read through gnoc chat and each may be missing in an older release, so each stands alone."""
+        G, a = self.G, self.runner.agent
+        out = {"model": _model_label(G)}
+
+        def part(key, fn):
+            try:
+                v = fn()
+            except Exception:  # noqa: BLE001 - a missing part is shown as missing, never as a failed turn
+                return
+            if v is not None:
+                out[key] = v
+
+        part("ctx", lambda: max(0, min(100, int(G.prompt_ctx_pct(a)))))
+        part("plan_mode", lambda: bool(a.s.get("plan_mode")))
+        part("effort", lambda: str(G.EFFORT[0])[:16])
+        part("offline", lambda: bool(G.OFFLINE[0]))
+        part("chat_mode", lambda: str(a.s.get("mode") or "auto")[:16])
+        part("conversation", lambda: str(a.s.get("sid") or "")[:64])
+        part("messages", lambda: len([m for m in (a.s.get("history") or [])
+                                      if isinstance(m, dict) and m.get("role") == "user"]))
+
+        def usage():
+            u = G.MON.session_usage()
+            return {"calls": int(u["calls"]), "in": int(u["in"]), "out": int(u["out"]),
+                    "cached": int(u.get("cached") or 0)}
+
+        def plan():
+            import gnoc_plan
+            p = gnoc_plan.load(a.s.get("sid"))
+            if not p:
+                return None
+            steps = [{"action": str(st.get("action") or "")[:300], "status": str(st.get("status") or "pending")[:12]}
+                     for st in p["steps"][:PLAN_STEPS_MAX] if isinstance(st, dict)]
+            return {"goal": str(p.get("goal") or "")[:300], "steps": steps}
+
+        def goal():
+            d = G._goal_live(a)      # the goal this conversation is driving, or None
+            return (str(d.get("text") or "")[:300] or None) if d else None
+
+        part("usage", usage)
+        part("plan", plan)
+        part("goal", goal)
+        return out
+
+    def emit_status(self):
+        with contextlib.suppress(Exception):   # the status line is a courtesy: it never fails a turn
+            self.pipe.emit("status", **self.status())
+
+    def _progress(self, tid):
+        def progress(piece):
+            # /work, /plan go and a live goal run turn after turn, and gnoc chat clears its Stop flag at the start
+            # of each: a Stop that lands between two turns would be forgotten. This side remembers it and raises
+            # the flag again whenever the stopped work prints anything.
+            if self.stopped and not self.G.INTERRUPT.is_set():
+                self.G.INTERRUPT.set()
+            if piece:
+                self.pipe.emit("progress", id=tid, text=piece)
+        return progress
+
     def run_turn(self, tid, text):
-        sent = [0]
-
-        def progress(tail):
-            new = tail[sent[0]:]
-            sent[0] = len(tail)
-            if new:
-                self.pipe.emit("progress", id=tid, text=new)
-
+        G, a = self.G, self.runner.agent
         self.busy.set()
         self.pipe.emit("turn_start", id=tid)
         ok = True
         try:
-            ready, why = model_ready(self.G)
+            # (the Stop flag was cleared when this message was accepted, see on_line: a Stop pressed while the
+            # model check below starts the engine must still stop the turn. 0.1 cleared it after the check.)
+            ready, why = model_ready(G)
+            if G.INTERRUPT.is_set():
+                ok = False
+                self.pipe.emit("answer", id=tid, text="Stopped.")
+                return
             if not ready:
                 ok = False
                 self.pipe.emit("error", id=tid, text=f"gnoc has no working model yet: {why}. "
                                                      "Run  gnoc setup  in a terminal to set one up.")
                 return
-            self.G.INTERRUPT.clear()
-            answer = self.runner.turn(text, typed=text, approver=self.approver, on_progress=progress)
+            a.interrupted = False
+            # An @path in the person's own message attaches that file, as it does in the terminal. gnoc chat's own
+            # function does it, with its own rules (never a secrets file). The typed words stay the original.
+            sent = text
+            try:
+                sent = G.expand_mentions(text) or text
+            except Exception:  # noqa: BLE001 - a gnoc chat without it: the mention stays plain text
+                sent = text
+            if a.s.get("plan_mode"):
+                # Plan mode: the lead proposes a plan and stops; nothing is implemented until the person says so.
+                before = len(a.s.get("history") or [])
+                with self.guarded(text, tid):
+                    G._plan_request(a, sent)
+                answer = self._last_answer(before) or "No plan was proposed."
+            else:
+                answer = self.runner.turn(sent, typed=text, approver=self.approver,
+                                          on_progress=self._progress(tid))
+                # the answer to the person's own message first; what a live goal then does is shown after it
+                self.pipe.emit("answer", id=tid, text=str(answer))
+                before = len(a.s.get("history") or [])
+                self.follow_goal(text, tid)
+                answer = self._last_answer(before)
+                if not answer:
+                    return
             self.pipe.emit("answer", id=tid, text=str(answer))
         except KeyboardInterrupt:
             ok = False
@@ -189,7 +415,83 @@ class Session:
             self.pipe.emit("error", id=tid, text=f"{type(e).__name__}: {e}")
         finally:
             self.busy.clear()
+            self.emit_status()
             self.pipe.emit("turn_end", id=tid, ok=ok)
+
+    def follow_goal(self, text, tid):
+        """A live /goal picks itself back up after the person's message, as it does at gnoc chat's prompt. Only when
+        this gnoc chat has the function and a goal is live; every action still asks."""
+        G, a = self.G, self.runner.agent
+        try:
+            live = bool(G._goal_live(a))
+        except Exception:  # noqa: BLE001
+            return
+        if not live or G.INTERRUPT.is_set() or self.stopped:
+            return
+        with self.guarded(None, tid):
+            G.goal_after_turn(a, text)
+
+    def custom_commands(self):
+        """The person's own command files, less every name gnoc chat answers itself. gnoc chat tries its own
+        commands before a command file, and a repo can hold a file named after one (<repo>/.gnoc/commands/
+        collab.md): that name would pass as "a command file" and run the built-in command instead. If gnoc
+        chat's own list cannot be read, no command file runs."""
+        try:
+            import gnoc_hooks
+            from gnoc_core.commands import builtin_command_names
+            return set(gnoc_hooks.commands(self.G.root())) - set(builtin_command_names({}))
+        except Exception:  # noqa: BLE001
+            return set()
+
+    def run_command(self, tid, line):
+        """One slash command, through the allow list and then gnoc chat's own handle_slash."""
+        G, a, slash = self.G, self.runner.agent, self.slash
+        self.busy.set()
+        shown = slash.mask(line)
+        # the key itself (and nothing shorter than a key could be) is replaced in everything sent back
+        self.pipe.scrub = tuple(w for w in line.split() if len(w) >= 8 and w not in shown.split())
+        self.pipe.emit("turn_start", id=tid, cmd=shown)
+        ok = True
+        try:
+            try:
+                cmd, _rest, run = slash.check(line, custom=self.custom_commands())
+            except slash.Refused as e:
+                ok = False
+                self.pipe.emit("error", id=tid, text=str(e))
+                return
+            if cmd == "help":
+                self.pipe.emit("output", id=tid, text=slash.help_text())
+                return
+            if G.INTERRUPT.is_set():
+                ok = False
+                self.pipe.emit("output", id=tid, text="Stopped.")
+                return
+            a.interrupted = False
+            before = len(a.s.get("history") or [])
+            sid = a.s.get("sid")
+            with self.guarded(None, tid) as cap:
+                G.handle_slash(a, run, {})
+            text = clean(cap.text).strip()
+            hist = a.s.get("history") or []
+            answered = (a.s.get("sid") == sid and len(hist) > before
+                        and (cmd in TURN_COMMANDS or cmd not in slash.WINDOW))
+            if answered and self._last_answer(before):
+                self.pipe.emit("answer", id=tid, text=self._last_answer(before))
+            else:
+                if len(text) > OUTPUT_MAX:
+                    text = text[:OUTPUT_MAX] + f"\n... ({len(text) - OUTPUT_MAX} more characters not shown)"
+                self.pipe.emit("output", id=tid, text=text or f"{shown}: done.")
+        except KeyboardInterrupt:
+            ok = False
+            self.pipe.emit("output", id=tid, text="Stopped.")
+        except Exception as e:  # noqa: BLE001 - one failed command must not end the session
+            ok = False
+            self.pipe.emit("error", id=tid, text=f"{type(e).__name__}: {e}")
+        finally:
+            self.busy.clear()
+            self.emit_status()
+            self.pipe.emit("turn_end", id=tid, ok=ok)
+            self.pipe.scrub = ()
 
     def loop(self):
         while True:
@@ -198,8 +500,11 @@ class Session:
                     self.cv.wait()
                 if self.stop:
                     return
-                tid, text = self.turns.pop(0)
-            self.run_turn(tid, text)
+                tid, text, kind = self.turns.pop(0)
+            if kind == "command":
+                self.run_command(tid, text)
+            else:
+                self.run_turn(tid, text)
 
     def on_line(self, raw):
         try:
@@ -209,20 +514,28 @@ class Session:
         if not isinstance(msg, dict):
             return
         kind = msg.get("t")
-        if kind == "turn":
+        if kind in ("turn", "command"):
             text = msg.get("text")
             if not isinstance(text, str) or not text.strip() or len(text) > MAX_TEXT:
                 self.pipe.emit("error", id=msg.get("id"), text="That message is empty or too long.")
+                return
+            if kind == "command" and self.slash is None:
+                self.pipe.emit("error", id=msg.get("id"), text="Commands are not available in this session.")
                 return
             with self.cv:
                 if self.busy.is_set() or self.turns:
                     self.pipe.emit("error", id=msg.get("id"), text="gnoc is still working on the last message.")
                     return
-                self.turns.append((str(msg.get("id") or secrets.token_hex(4)), text))
+                # A new message starts with the Stop flag down. It is cleared here, when the message is accepted,
+                # not when its turn begins: a Stop that arrives after this line is for this message.
+                self.G.INTERRUPT.clear()
+                self.stopped = False
+                self.turns.append((str(msg.get("id") or secrets.token_hex(4)), text, kind))
                 self.cv.notify()
         elif kind == "answer":
             self.answer(msg.get("id"), msg.get("yes"))
         elif kind == "interrupt":
+            self.stopped = True
             self.G.INTERRUPT.set()
             self.deny_all()
         elif kind == "mode" and msg.get("mode") in MODES:
@@ -292,7 +605,7 @@ def main(argv=None):
     runner.configure(G, args.state)
     G._ACTIVE_ROOT[0] = os.path.realpath(args.repo)
     try:
-        sess = Session(pipe, G, runner, os.path.realpath(args.repo))
+        sess = Session(pipe, G, runner, os.path.realpath(args.repo), slash=_load_slash())
     except Exception as e:  # noqa: BLE001
         pipe.emit("fatal", text=f"could not start a gnoc session: {type(e).__name__}: {e}")
         return 2
@@ -306,6 +619,7 @@ def main(argv=None):
                if isinstance(m, dict) and m.get("role") in ("user", "assistant")]
     pipe.emit("ready", model=_model_label(G), gnoc_version=version, sid=str(sess.runner.agent.s.get("sid") or ""),
               turns=len([m for m in history if m.get("role") == "user"]))
+    sess.emit_status()
 
     t = threading.Thread(target=sess.loop, name="gnoc-code-turns", daemon=True)
     t.start()

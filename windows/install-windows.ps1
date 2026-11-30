@@ -62,8 +62,13 @@ try {
   $distros = @()
   if (Get-Command wsl.exe -ErrorAction SilentlyContinue) {
     # wsl.exe -l writes UTF-16; read as the console's code page, every other byte is a NUL to drop.
-    $distros = @(Quiet { wsl.exe --list --quiet } | ForEach-Object { ([string]$_ -replace "`0", '').Trim() } |
-                 Where-Object { $_ -and $_ -notmatch '^docker-desktop' })
+    # With no distribution installed, wsl.exe prints a sentence saying so instead of a list (and exits non-zero):
+    # only lines that can be a distribution name count, so that sentence is never taken for one.
+    $listed = @(Quiet { wsl.exe --list --quiet })
+    if ($LASTEXITCODE -eq 0) {
+      $distros = @($listed | ForEach-Object { ([string]$_ -replace "`0", '').Trim() } |
+                   Where-Object { $_ -and $_ -notmatch '^docker-desktop' -and $_ -match '^[A-Za-z0-9._-]+$' })
+    }
   }
 
   if ($distros.Count -eq 0) {

@@ -5,7 +5,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ruff check .
-mypy --ignore-missing-imports gnoccode build.py
+mypy --ignore-missing-imports gnoccode build.py release.py
 shellcheck -s sh gnoc-code
 shellcheck install.sh uninstall.sh windows/install-in-wsl.sh
 (cd tests && python3 -m unittest -q)

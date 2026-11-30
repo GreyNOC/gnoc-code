@@ -41,14 +41,19 @@
         <div class="status" id="status" hidden><span class="eyes" aria-hidden="true">◉◉</span><span id="statusText"></span><span class="dim" id="statusTime"></span></div>
         <form class="composer" id="composer">
           <label class="sr" for="input">Message gnoc</label>
-          <textarea id="input" rows="3" placeholder="Tell gnoc what to do. Enter sends, Shift+Enter is a new line" maxlength="32000"></textarea>
+          <div class="cmdmenu" id="cmdMenu" role="listbox" aria-label="Commands" hidden></div>
+          <textarea id="input" rows="3" placeholder="Tell gnoc what to do, or type / for a command. Enter sends, Shift+Enter is a new line" maxlength="32000" aria-controls="cmdMenu" aria-autocomplete="list"></textarea>
           <div class="bar">
             <div class="modes" role="group" aria-label="Mode">
               <button type="button" class="mode" data-mode="ask" aria-pressed="true">Ask</button>
               <button type="button" class="mode" data-mode="edits" aria-pressed="false">Auto-accept edits</button>
             </div>
+            <a href="#" class="plus" id="importLink" role="button" aria-label="Import files into this session's folder" title="Import files: pick one or more, and they are copied into this session's folder">+</a>
+            <input type="file" id="importInput" multiple hidden>
+            <button type="button" class="mode solo" id="planBtn" aria-pressed="false" title="Plan mode: gnoc proposes a plan for each message and waits for your go-ahead before it changes anything">Plan first</button>
             <div class="grow"></div>
-            <span class="note mono" id="modelLabel"></span>
+            <span class="note mono" id="ctxLabel" title="How full the model's context is"></span>
+            <button type="button" class="modelbtn mono" id="modelLabel" title="The model that answers. Click to see or change it"></button>
             <button type="button" class="btn danger" id="stopBtn" hidden>Stop</button>
             <button type="submit" class="btn primary" id="sendBtn">Send</button>
           </div>
@@ -84,9 +89,11 @@
     <aside class="panel" id="panel" aria-label="Session details" hidden>
       <div class="tabs" role="tablist">
         <button type="button" role="tab" class="tab" data-tab="changes" aria-selected="true">Changes</button>
+        <button type="button" role="tab" class="tab" data-tab="plan" aria-selected="false">Plan</button>
         <button type="button" role="tab" class="tab" data-tab="info" aria-selected="false">Session</button>
       </div>
       <div class="tabbody" id="tabChanges"></div>
+      <div class="tabbody" id="tabPlan" hidden></div>
       <div class="tabbody" id="tabInfo" hidden></div>
     </aside>
   </div>

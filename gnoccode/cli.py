@@ -8,6 +8,7 @@
     gnoc-code version      print the version
 """
 import argparse
+import fcntl
 import json
 import os
 import secrets
@@ -88,8 +89,38 @@ def _retire_other_version(info, health):
     return False
 
 
+def _one_server():
+    """The lock that makes this the only gnoc code server on this data folder, or None when another holds it.
+    Two launches a moment apart (a double-click on the icon) each found no server and each started one; the two
+    then wrote the same session index and event logs over each other. The lock is held for the server's life and
+    goes with the process, however it ends."""
+    path = os.path.join(paths.ensure(paths.data_dir()), "server.lock")
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
+
+
 def serve(port=0, open_window=True, print_url=False, idle_exit=0):
     from . import server as srv_mod
+    lock = _one_server()
+    if lock is None:
+        # another server has this data folder: leave it to it. `gnoc-code url` and the launchers read its link
+        # from server.json; someone who typed `gnoc-code serve` is told.
+        for _ in range(40):
+            info = paths.read_json(paths.server_file(), {})
+            if _alive(info):
+                if print_url:
+                    print(_url(info["port"], info["token"]), flush=True)
+                elif sys.stderr.isatty():
+                    print("gnoc code is already running. Open it with  gnoc-code", file=sys.stderr)
+                return 0
+            time.sleep(0.25)
+        print("Another gnoc code server holds this data folder but is not answering.", file=sys.stderr)
+        return 4
     sup = Supervisor(_engine)
     token = secrets.token_urlsafe(32)
     app = srv_mod.App(sup, port, token, idle_exit=idle_exit, settings_reader=srv_mod.read_settings)
@@ -102,9 +133,13 @@ def serve(port=0, open_window=True, print_url=False, idle_exit=0):
     url = _url(app.port, token)
     if print_url:
         print(url, flush=True)
-    else:
+    elif sys.stderr.isatty():
         print(f"gnoc code {paths.VERSION} is running. Open it here (Ctrl-C to stop):\n  {url}",
               file=sys.stderr, flush=True)
+    else:
+        # stderr is a log file (the launchers start the server that way): the link carries the launch token and
+        # a log is read for troubleshooting, so it gets the port and nothing more. `gnoc-code url` prints the link.
+        print(f"gnoc code {paths.VERSION} is running on port {app.port}.", file=sys.stderr, flush=True)
     stop = threading.Event()
 
     def _bye(*_):
@@ -130,6 +165,7 @@ def serve(port=0, open_window=True, print_url=False, idle_exit=0):
                 os.remove(paths.server_file())
             except OSError:
                 pass
+        os.close(lock)
     return 0
 
 
@@ -140,7 +176,7 @@ def running_url(start=True):
         return _url(info["port"], info["token"])
     if not start:
         return None
-    log = open(os.path.join(paths.ensure(paths.log_dir()), "server.log"), "ab")
+    log = paths.open_log(os.path.join(paths.log_dir(), "server.log"))
     try:
         subprocess.Popen([sys.executable, "-I", "-c", ENTRY, paths.APP_DIR, "serve", "--no-open", "--idle-exit", "900"],
                          stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,

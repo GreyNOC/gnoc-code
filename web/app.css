@@ -174,3 +174,50 @@ dialog.wide{width:min(760px,94vw)}
 .browser .row{margin-top:10px}
 .newhere{display:flex;gap:8px;margin-top:10px}
 .newhere input{flex:1;min-width:0}
+.mode.solo{border:1px solid var(--rule);margin-left:4px}
+.mode.solo[aria-pressed="true"]{border-color:var(--signal);color:var(--ice);background:var(--raised)}
+.modelbtn{background:none;border:0;color:var(--muted);font-size:12.5px;padding:4px 6px;border-radius:var(--r-ctl);cursor:pointer;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.modelbtn:hover,.modelbtn:focus-visible{color:var(--ink);background:var(--raised)}
+.modelbtn:empty{display:none}
+.composer{position:relative}
+.cmdmenu{position:absolute;left:32px;right:32px;bottom:100%;max-height:300px;overflow-y:auto;background:var(--raised);border:1px solid var(--rule-strong);border-radius:var(--r-box);padding:4px;z-index:5}
+.cmdmenu .opt{display:flex;gap:12px;align-items:baseline;width:100%;background:none;border:0;color:var(--sub);font:400 13px var(--sans);text-align:left;padding:6px 10px;border-radius:var(--r-ctl);cursor:pointer}
+.cmdmenu .opt[aria-selected="true"],.cmdmenu .opt:hover{background:var(--rule);color:var(--ink)}
+.cmdmenu .opt .u{font-family:var(--mono);font-size:12.5px;color:var(--ice);flex:0 0 auto;max-width:55%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cmdmenu .opt .a{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.you.cmd p{font-family:var(--mono);font-size:13px;color:var(--ice)}
+.output{font-family:var(--mono);font-size:12.5px;line-height:1.6;background:var(--code);border:1px solid var(--rule);border-radius:var(--r-box);padding:12px 14px;margin:0;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--sub);max-height:520px;overflow-y:auto}
+.steps{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px;font-size:13px}
+.steps li{display:flex;gap:10px;align-items:baseline;color:var(--sub)}
+.steps li .box{font-family:var(--mono);flex:0 0 auto;color:var(--muted)}
+.steps li.done{color:var(--muted)} .steps li.done .box{color:var(--ok)}
+.steps li.doing{color:var(--ink)} .steps li.doing .box{color:var(--link)}
+.steps li.skipped{color:var(--muted);text-decoration:line-through}
+.meter{height:4px;border-radius:2px;background:var(--rule);overflow:hidden}
+.meter i{display:block;height:100%;background:var(--signal)}
+.meter.high i{background:var(--warn)}
+@media (max-width:760px){.cmdmenu{left:14px;right:14px}}
+.meter i.w0{width:0%}
+.meter i.w5{width:5%}
+.meter i.w10{width:10%}
+.meter i.w15{width:15%}
+.meter i.w20{width:20%}
+.meter i.w25{width:25%}
+.meter i.w30{width:30%}
+.meter i.w35{width:35%}
+.meter i.w40{width:40%}
+.meter i.w45{width:45%}
+.meter i.w50{width:50%}
+.meter i.w55{width:55%}
+.meter i.w60{width:60%}
+.meter i.w65{width:65%}
+.meter i.w70{width:70%}
+.meter i.w75{width:75%}
+.meter i.w80{width:80%}
+.meter i.w85{width:85%}
+.meter i.w90{width:90%}
+.meter i.w95{width:95%}
+.meter i.w100{width:100%}
+.plus{display:inline-flex;align-items:center;justify-content:center;min-width:30px;min-height:30px;font:500 20px/1 var(--sans);color:var(--link);text-decoration:none;border-radius:var(--r-ctl);margin-left:4px}
+.plus:hover,.plus:focus-visible{color:var(--ice);background:var(--raised)}
+.plus[aria-disabled="true"]{opacity:.5;pointer-events:none}

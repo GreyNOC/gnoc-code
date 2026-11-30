@@ -147,6 +147,11 @@ class Window(unittest.TestCase):
                 chooser.value.set_files([os.path.join(picked, "spec.md"), os.path.join(picked, "my notes.txt")])
                 pg.wait_for_selector(".line:has-text('Imported spec.md')")
                 pg.wait_for_selector(".line:has-text('Imported my notes.txt')")
+                # the names go into the box once the last upload has answered, a moment after its line appears
+                for _ in range(100):
+                    if pg.input_value("#input") != "read":
+                        break
+                    time.sleep(0.05)
                 self.assertEqual(pg.input_value("#input"), 'read @spec.md "my notes.txt" ')
                 with open(os.path.join(repo, "spec.md")) as fh:
                     self.assertEqual(fh.read(), "# spec\n")

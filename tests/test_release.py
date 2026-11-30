@@ -46,7 +46,8 @@ class Release(unittest.TestCase):
         raw = open(os.path.join(self.site, "manifest.json"), "rb").read()
         m = json.loads(raw)
         self.assertEqual((m["name"], m["version"], m["notes"]), ("gnoc-code", VERSION, "What changed, in one line."))
-        self.assertEqual(set(m["files"]), {"linux", "deb", "windows", "windows-portable"})
+        self.assertLessEqual({"linux", "deb", "windows", "windows-portable"}, set(m["files"]))
+        self.assertLessEqual(set(m["files"]), {"linux", "deb", "windows", "windows-portable", "windows-setup"})
         sig = base64.b64decode(open(os.path.join(self.site, "manifest.json.sig")).read().strip())
         self.assertTrue(ed25519.verify(bytes.fromhex(self.pub), raw, sig))
         for meta in m["files"].values():

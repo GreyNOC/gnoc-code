@@ -8,5 +8,6 @@ ruff check .
 mypy --ignore-missing-imports gnoccode build.py release.py
 shellcheck -s sh gnoc-code
 shellcheck install.sh uninstall.sh windows/install-in-wsl.sh
+shellcheck -s sh windows/prepare-wsl.sh
 (cd tests && python3 -m unittest -q)
 python3 build.py

@@ -13,7 +13,11 @@
   Each run writes install-log.txt next to this script, so a problem can be read afterwards.
 #>
 [CmdletBinding()]
-param([switch]$Yes, [switch]$FromCmd)
+param([switch]$Yes, [switch]$FromCmd, [switch]$Unattended)
+# -Unattended is how gnoc-code-setup.exe runs this: nothing is asked and nothing waits for a key. Its exit code
+# tells the setup program what happened: 0 installed, 10 WSL or a Linux distribution is missing (the setup
+# program installs it and runs this again), 11 the distribution is there but has never been started, 1 anything
+# else (install-log.txt beside this script says what).
 Set-StrictMode -Version 3
 $ErrorActionPreference = 'Stop'
 
@@ -26,14 +30,14 @@ try { Start-Transcript -Path $log -Force | Out-Null } catch { $log = $null }
 
 function Say($m) { Write-Host $m }
 function Ask($q) {
-  if ($Yes) { Say "$q yes"; return $true }
+  if ($Yes -or $Unattended) { Say "$q yes"; return $true }
   $a = Read-Host "$q [Y/n]"
   return ($a -eq '' -or $a -match '^(y|yes)$')
 }
 function Finish([int]$code) {
   try { Stop-Transcript | Out-Null } catch { $null = $_ }
   # Started from "Install gnoc code.cmd", which pauses itself; started any other way, keep the window open here.
-  if (-not $FromCmd) { Read-Host 'Press Enter to close' | Out-Null }
+  if (-not $FromCmd -and -not $Unattended) { Read-Host 'Press Enter to close' | Out-Null }
   exit $code
 }
 function Fail($m) {
@@ -74,6 +78,7 @@ try {
   if ($distros.Count -eq 0) {
     Say ''
     Say 'gnoc code runs inside WSL, the Linux that is built into Windows, and it is not set up on this PC.'
+    if ($Unattended) { Finish 10 }
     if (-not (Ask 'Install WSL with Ubuntu now? Windows will ask for administrator permission.')) {
       Fail 'WSL is needed. Install it with:  wsl --install -d Ubuntu   then run this installer again.'
     }
@@ -98,6 +103,10 @@ try {
   if ($distro -notmatch '^[A-Za-z0-9._-]+$') { Fail "WSL listed a distribution name this installer cannot use: '$distro'." }
   $null = Quiet { wsl.exe -d $distro --exec true }
   if ($LASTEXITCODE -ne 0) {
+    if ($Unattended) {
+      Say "The '$distro' Linux distribution has not been started yet."
+      Finish 11
+    }
     Fail "the '$distro' Linux distribution does not start. Open it from the Start menu once to finish its setup, then run this again."
   }
   Say "  WSL: using the '$distro' distribution"
@@ -113,6 +122,13 @@ try {
     Fail 'WSL could not read this folder. Move the extracted folder somewhere under C:\Users and try again.'
   }
 
+  if ($Unattended) {
+    # What gnoc code's first run would need a Linux password for (Python's venv module, git), installed as root
+    # here instead: wsl.exe -u root asks for none. Nothing else in this script runs as root.
+    $wslPrepare = ((Quiet { wsl.exe -d $distro --exec wslpath -a -u (Join-Path $here 'prepare-wsl.sh') }) -join '').Trim()
+    if ($wslPrepare) { & wsl.exe -d $distro -u root --exec sh $wslPrepare }
+  }
+
   Say ''
   Say "Installing gnoc code inside $distro..."
   & wsl.exe -d $distro --exec bash $wslHelper $wslTar
@@ -120,7 +136,12 @@ try {
 
   Say ''
   Say 'First-run setup inside WSL. It asks before it installs anything, and sudo may ask for your Linux password:'
-  & wsl.exe -d $distro --exec bash -lc 'exec $HOME/.local/bin/gnoc-code setup'
+  if ($Unattended) {
+    Say 'Setting up gnoc code inside WSL (this downloads gnoc chat if it is not there yet)...'
+    & wsl.exe -d $distro --exec bash -lc 'exec $HOME/.local/bin/gnoc-code setup --yes'
+  } else {
+    & wsl.exe -d $distro --exec bash -lc 'exec $HOME/.local/bin/gnoc-code setup'
+  }
   if ($LASTEXITCODE -ne 0) { Say 'Setup did not finish. gnoc code offers it again the first time you open it.' }
 
   # ---------------------------------------------------------------- the Windows side
@@ -154,6 +175,7 @@ try {
 
   Say ''
   Say 'Installed. Open "gnoc code" from the Start menu.'
+  if ($Unattended) { Finish 0 }
   if (Ask 'Open it now?') {
     Start-Process -FilePath $ps -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$dest\gnoc-code.ps1`""
   }

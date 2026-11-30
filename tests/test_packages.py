@@ -3,6 +3,7 @@ import hashlib
 import os
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -12,6 +13,8 @@ from helpers import ROOT
 
 VERSION = open(os.path.join(ROOT, "VERSION")).read().strip()
 DIST = os.path.join(ROOT, "dist")
+sys.path.insert(0, ROOT)
+import build as build_module  # noqa: E402
 
 
 def build():
@@ -95,12 +98,39 @@ class Packages(unittest.TestCase):
                 out = subprocess.run(["sh", app, "version"], capture_output=True, text=True)
                 self.assertEqual(out.stdout.strip(), VERSION, out.stderr)
 
+    @unittest.skipUnless(build_module.find_makensis(), "makensis (NSIS) is not installed")
+    def test_windows_setup_program(self):
+        """One file, built from the same payload as the zip, the same bytes on every build, and it never asks for
+        administrator rights itself (only Windows' own WSL install does)."""
+        exe = os.path.join(DIST, f"gnoc-code-{VERSION}-windows-setup.exe")
+        blob = open(exe, "rb").read()
+        self.assertEqual(blob[:2], b"MZ")
+        self.assertIn(b"Nullsoft", blob)
+        self.assertIn(b'level="asInvoker"', blob, "the setup program must not ask for administrator rights")
+        self.assertNotIn(b'level="requireAdministrator"', blob)
+        self.assertLess(len(blob), 4 << 20)
+        nsi = open(os.path.join(ROOT, "windows", "setup.nsi"), encoding="ascii").read()
+        self.assertIn("RequestExecutionLevel user", nsi)
+        self.assertIn('install-windows.ps1" -Unattended', nsi)
+        self.assertIn("nsExec::ExecToLog", nsi, "the installer's output shows in the progress pane, not a console")
+        self.assertIn('"--install -d Ubuntu --no-launch"', nsi)
+        self.assertIn("RunOnce", nsi, "setup carries on by itself after the restart WSL may need")
+        self.assertIn("MB_YESNO", nsi, "installing WSL is asked first")
+        # every file the unattended installer reads is in the payload
+        names = {n for n, _ in build_module.windows_payload(f"gnoc-code-{VERSION}-linux.tar.gz")}
+        for must in ("install-windows.ps1", "gnoc-code.ps1", "uninstall-windows.ps1", "install-in-wsl.sh",
+                     "prepare-wsl.sh", "gnoc-code.ico", "VERSION", f"gnoc-code-{VERSION}-linux.tar.gz"):
+            self.assertIn(must, names)
+
     def test_manifest_lists_every_package(self):
         import json
         with open(os.path.join(DIST, "manifest.json")) as fh:
             manifest = json.load(fh)
         self.assertEqual(manifest["version"], VERSION)
-        self.assertEqual(set(manifest["files"]), {"linux", "deb", "windows", "windows-portable"})
+        want = {"linux", "deb", "windows", "windows-portable"}
+        if build_module.find_makensis():
+            want.add("windows-setup")
+        self.assertEqual(set(manifest["files"]), want)
         for row in manifest["files"].values():
             self.assertEqual(self.second[row["file"]], row["sha256"])
             self.assertEqual(os.path.getsize(os.path.join(DIST, row["file"])), row["bytes"])

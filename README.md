@@ -38,7 +38,22 @@ would make and makes none.
 sudo apt install ./gnoc-code_*_all.deb
 ```
 
-### Windows 10 and 11: `gnoc-code-<version>-windows.zip`
+### Windows 10 and 11: `gnoc-code-<version>-windows-setup.exe`
+
+Download it and double-click it. It installs gnoc code for your Windows user only and adds it to the Start menu
+and to Settings > Apps.
+
+- gnoc code runs inside WSL, the Linux that is built into Windows. Setup uses the WSL you have. If there is none,
+  it asks once and lets Windows install it with Ubuntu; Windows asks for administrator permission and may need a
+  restart, and setup then carries on by itself the next time you sign in.
+- Windows may say "Windows protected your PC", because the file is not code-signed yet: choose **More info**,
+  then **Run anyway**. Check your download first (below).
+- A record of each run is in `%LOCALAPPDATA%\Programs\gnoc-code\setup\install-log.txt`.
+- `gnoc-code-setup.exe /S` installs with no window at all (it does not install WSL in that mode).
+
+### Windows 10 and 11, as a zip of scripts: `gnoc-code-<version>-windows.zip`
+
+The same install, as plain scripts you can read first.
 
 Right-click the zip, choose **Extract All**, open the folder and double-click **Install gnoc code.cmd**. (If you
 double-click it inside the zip without extracting, it says so and offers to extract the zip for you.)

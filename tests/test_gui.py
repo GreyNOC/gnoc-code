@@ -64,6 +64,102 @@ class Window(unittest.TestCase):
             model.stop()
         self.assertEqual(errors, [])
 
+    def test_commands_in_the_window(self):
+        """Typing / lists the commands, a command's output shows as text, Plan first follows what gnoc chat says, a
+        terminal-only command is refused in words, and none of it trips the page's CSP."""
+        model = FakeModel()
+        srv = Server(engine=True, model=model)
+        shots = os.environ.get("GNOC_CODE_SHOTS")
+        errors = []
+        try:
+            repo = tempfile.mkdtemp(dir=srv.home)
+            subprocess.run(["git", "init", "-q", repo], check=True)
+            with sync_playwright() as p:
+                b = p.chromium.launch(executable_path=CHROME, args=["--no-sandbox"])
+                pg = b.new_page(viewport={"width": 1440, "height": 1000})
+                pg.on("console", lambda m: errors.append(m.text) if m.type in ("error", "warning") else None)
+                pg.on("pageerror", lambda e: errors.append(str(e)))
+                pg.goto(f"{srv.origin}/#t={srv.token}")
+                pg.wait_for_selector("#app:not([hidden])", timeout=10000)
+                pg.click("#newSession2")
+                pg.fill("#repoPath", repo)
+                pg.click("#newForm button[type=submit]")
+                pg.wait_for_selector(".sess[aria-current=true]")
+
+                # the menu: "/" lists, typing narrows, Enter completes a name typed in part
+                pg.click("#input")
+                pg.keyboard.type("/")
+                pg.wait_for_selector("#cmdMenu:not([hidden]) .opt")
+                self.assertGreater(pg.locator("#cmdMenu .opt").count(), 10)
+                self.assertEqual(pg.locator("#cmdMenu .opt .u:text-is('/auto')").count(), 0)
+                pg.keyboard.type("usa")
+                pg.wait_for_selector("#cmdMenu .opt[aria-selected=true] .u:text-is('/usage')")
+                self.assertEqual(pg.locator("#cmdMenu .opt").count(), 1)
+                if shots:
+                    pg.screenshot(path=os.path.join(shots, "command-menu.png"))
+                pg.keyboard.press("Enter")
+                self.assertEqual(pg.input_value("#input"), "/usage ")
+                pg.wait_for_selector("#cmdMenu", state="hidden")
+                pg.keyboard.press("Enter")
+                pg.wait_for_selector(".output:has-text('context')", timeout=60000)
+                pg.wait_for_selector(".you.cmd p:text-is('/usage')")
+                pg.wait_for_selector("#sendBtn:not([disabled])")
+                pg.wait_for_selector("#modelLabel:not(:empty)")
+                pg.wait_for_selector("#ctxLabel:has-text('context')")
+
+                # Plan first sends /plan on, and the button shows what gnoc chat then reports
+                pg.click("#planBtn")
+                pg.wait_for_selector("#planBtn[aria-pressed=true]", timeout=30000)
+                pg.wait_for_selector("#sendBtn:not([disabled])")
+                pg.click(".tab[data-tab=plan]")
+                pg.wait_for_selector("#tabPlan:has-text('Plan mode is on')")
+                pg.click("#planBtn")
+                pg.wait_for_selector("#planBtn[aria-pressed=false]", timeout=30000)
+                pg.wait_for_selector("#sendBtn:not([disabled])")
+
+                # a command that stays in the terminal is refused in words, and Send works again after
+                pg.fill("#input", "/skipperms on")
+                pg.keyboard.press("Enter")
+                pg.wait_for_selector(".line.err:has-text('terminal')")
+                pg.wait_for_selector("#sendBtn:not([disabled])")
+                self.assertEqual(pg.input_value("#input"), "/skipperms on", "a refused command stays to be edited")
+
+                # Escape closes the menu and leaves the text; a slash later in a message opens nothing
+                pg.fill("#input", "")
+                pg.keyboard.type("/pl")
+                pg.wait_for_selector("#cmdMenu:not([hidden])")
+                pg.keyboard.press("Escape")
+                pg.wait_for_selector("#cmdMenu", state="hidden")
+                self.assertEqual(pg.input_value("#input"), "/pl")
+                pg.fill("#input", "")
+                pg.keyboard.type("look in src/")
+                self.assertTrue(pg.locator("#cmdMenu").is_hidden())
+                # the + link: pick two files, they are copied into the folder and named in the message box
+                picked = tempfile.mkdtemp(dir=srv.tmp)
+                for name, text in (("spec.md", "# spec\n"), ("my notes.txt", "n\n")):
+                    with open(os.path.join(picked, name), "w") as fh:
+                        fh.write(text)
+                pg.fill("#input", "read")
+                self.assertEqual(pg.get_attribute("#importLink", "href"), "#")
+                with pg.expect_file_chooser() as chooser:
+                    pg.click("#importLink")
+                self.assertTrue(chooser.value.is_multiple())
+                chooser.value.set_files([os.path.join(picked, "spec.md"), os.path.join(picked, "my notes.txt")])
+                pg.wait_for_selector(".line:has-text('Imported spec.md')")
+                pg.wait_for_selector(".line:has-text('Imported my notes.txt')")
+                self.assertEqual(pg.input_value("#input"), 'read @spec.md "my notes.txt" ')
+                with open(os.path.join(repo, "spec.md")) as fh:
+                    self.assertEqual(fh.read(), "# spec\n")
+                self.assertTrue(os.path.exists(os.path.join(repo, "my notes.txt")))
+                if shots:
+                    pg.screenshot(path=os.path.join(shots, "commands.png"))
+                b.close()
+        finally:
+            srv.cleanup()
+            model.stop()
+        # the refused /skipperms is a 409 by design, and the browser notes every failed request in its console
+        self.assertEqual([e for e in errors if "status of 409" not in e], [])
+
     def test_new_session_folders(self):
         """A name makes a folder in Downloads; a missing full path is created only after "Create folder and start"."""
         srv = Server()

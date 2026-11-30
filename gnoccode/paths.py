@@ -30,8 +30,39 @@ def data_dir():
 
 
 def ensure(path):
-    os.makedirs(path, mode=0o700, exist_ok=True)
+    """Make a folder of gnoc code's own, owner-only. os.makedirs gives its mode to the last folder alone, so every
+    missing level is made here one at a time: 0.1 left sessions/ group- and world-readable under a loose umask."""
+    path = os.path.abspath(path)
+    missing = []
+    probe = path
+    while not os.path.isdir(probe):
+        missing.append(probe)
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    for folder in reversed(missing):
+        try:
+            os.mkdir(folder, 0o700)
+        except FileExistsError:
+            continue
+        try:
+            os.chmod(folder, 0o700)     # mkdir's mode is cut by the umask; this is not
+        except OSError:
+            pass                        # a drive that keeps no modes (a Windows drive under WSL)
     return path
+
+
+def open_log(path):
+    """A log of gnoc code's own, opened for appending and readable only by its owner (it can hold folder names,
+    and before 0.2 the server's log held the launch link)."""
+    ensure(os.path.dirname(path))
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    except OSError:
+        pass
+    return os.fdopen(fd, "ab")
 
 
 def setup_file():

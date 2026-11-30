@@ -17,6 +17,9 @@ computer. Version: see `VERSION`. Released under the MIT license.
 
 ## Install
 
+Download the current release from <https://chat.grey-noc.com/gnoc-code>. Every package there is covered by a
+signature from the GreyNOC release key, and the page says how to check one by hand.
+
 ### Linux, any distribution: `gnoc-code-<version>-linux.tar.gz`
 
 ```bash
@@ -52,6 +55,23 @@ double-click it inside the zip without extracting, it says so and offers to extr
   `~/.local/share/gnoc-code/logs/server.log` inside WSL.
 - Windows may warn that the file came from the internet. The scripts are plain text: open
   `install-windows.ps1` in Notepad to read exactly what it does.
+
+### Windows 10 and 11, portable: `gnoc-code-<version>-windows-portable.zip`
+
+Nothing is installed on Windows: no Start menu entry, no registry key, no files outside the folder. Extract the
+zip anywhere (a folder under `C:\Users` works best) and double-click **gnoc code.cmd** in it each time.
+
+- gnoc code runs from the `app` folder inside the extracted folder, through WSL. The portable package does not
+  install WSL: if it is missing, the message says how (`wsl --install -d Ubuntu`, restart, open Ubuntu once).
+  The installer package above does that for you.
+- It needs Python 3.10 or newer inside WSL (Ubuntu 22.04 and newer have it). The first time it opens, the
+  first-run setup runs in a window and asks before it installs anything inside WSL.
+- It uses the WSL distribution gnoc chat is in (else Ubuntu) and remembers the choice in `distro.txt` in its
+  folder. `launcher-log.txt` there records each launch.
+- Your sessions are kept inside WSL (`~/.local/share/gnoc-code`), not in the folder. To remove gnoc code, delete
+  the folder; `wsl rm -rf ~/.local/share/gnoc-code` deletes the sessions too.
+- A folder whose path has a quote, a `$` or a `!` in it is refused with a message:
+  move the folder.
 
 ### Check your download first
 
@@ -96,6 +116,25 @@ missing. **It asks before it installs anything.**
   hold (`< > : " / \ | ? *`, or a trailing dot). `GNOC_CODE_DOWNLOADS` sets a different folder for new projects.
 - **Type what you want done**. Enter sends, Shift+Enter starts a new line. Each tool call gnoc makes shows as
   a card. Click a card to see its output. The full terminal text of every turn is under **Terminal output**.
+  An `@path` in your message attaches that file, as it does in gnoc chat (never a secrets file).
+- **Import files**: the **+** link under the box opens your system's file picker. Pick one or more files and
+  they are copied into the session's folder and named in your message as `@name`, so gnoc reads them. A file is
+  never replaced (a taken name becomes `name (2).ext`), hidden files are not imported, and one file can be up to
+  32 MB. On Windows the picker is Explorer's, so files anywhere on the PC can be imported.
+- **Commands**: type `/` for the list. The window runs gnoc chat's own commands through gnoc chat itself:
+  - `/model`, `/claude api <key>`, `/claude on` (and `/gpt`, `/gemini`, `/grok`, `/llama`, `/mistral`,
+    `/deepseek`, `/kimi`, `/qwen`, `/cloud add ...`) choose which model answers. An API key you type is stored
+    by gnoc chat in `~/.config/gnoc`; the window shows it as `••••` and never writes it to a session log.
+    The model choice is gnoc chat's own setting, so it is the terminal's too.
+  - `/plan <request>`, `/work <task>`, `/deep <request>`, `/goal <objective>`, `/tasks` and `/review` plan and
+    run longer work. Every action in them still asks.
+  - `/new`, `/sessions`, `/resume`, `/fork`, `/compact`, `/export`, `/usage`, `/changes`, `/undo`, `/effort`,
+    `/offline`, `/tools`, `/agents`, `/jobs`, `/bg`, `/doctor` and the rest are in `/help`.
+  - Your own command files (`~/.gnoc/commands/<name>.md`) run as `/<name>`.
+- **Plan first**: gnoc proposes a plan for each message and waits. The **Plan** tab shows the plan and its
+  progress, and **Work the plan** starts it.
+- **The bar under the box** shows the model that answers (click it to see or change it) and how full its
+  context is. The **Session** tab has the token counts.
 - **Approvals**: when gnoc wants to change something, it stops and shows exactly what. **Allow once** or
   **Deny**. Nothing runs until you choose, and no answer within 5 minutes counts as a no.
 - **Modes**: **Ask** (the default) asks before every change. **Auto-accept edits** lets file edits inside the
@@ -114,23 +153,40 @@ messenger gateway uses, so an approval only counts when you click **Allow once**
   launcher opens, it refuses requests that name another host or come from another site, and it shows the page
   under a strict Content Security Policy.
 - Text from a model, a tool or a file is always shown as text, never run as page code.
-- Slash commands stay in gnoc chat's terminal for now. Commands such as `/file` and `/permissions` only count
-  when typed at gnoc chat's own keyboard, and gnoc code keeps that rule.
-- Skip-permissions is not offered in gnoc code.
+- The window runs only the slash commands on its own list (`gnoccode/slash.py`). The commands that widen what
+  gnoc may do without asking, or that only count when typed at gnoc chat's own keyboard, stay in the terminal:
+  `/auto`, `/skipperms`, `/permissions`, `/approve`, `/file`, `/send`, `/schedule`, `/skills`, `/plugins`,
+  `/hooks`, `/sandbox` and `/defender`. A command gnoc code does not know is refused, not passed through, and
+  a command that starts work runs under the same approvals as a message.
+- Skip-permissions and auto-approve are not offered in gnoc code.
 
 `SECURITY.md` covers the details and how to report a problem. `PRIVACY.md` lists what leaves your computer.
 
 ## What this version does not do yet
 
-gnoc code 0.1 is the first release. These are planned:
-
-- Plan mode, subagent and background-process panels, and live token counts. They need gnoc chat to report
-  its steps as structured events. Until then, gnoc code reads tool calls from gnoc chat's own output.
-- Slash commands from the window.
-- Sharing sessions with `gnoc chat -r`. Each gnoc code session keeps its own gnoc chat state, so it never
-  changes the goal or settings of a chat open in your terminal.
-- Keep or revert per hunk in the Changes view (it is read-only today).
+- Subagent and background-process panels. `/agents`, `/jobs` and `/bg` show them as text; live panels need gnoc
+  chat to report its steps as structured events. Until then, gnoc code reads tool calls from gnoc chat's own
+  output.
+- The commands listed under "How it keeps you safe", which stay in gnoc chat's terminal on purpose, and a few
+  that drive its screen (`/thoughts`, `/copy`, `/top`).
+- Sharing sessions with `gnoc chat -r`. Each gnoc code session keeps its own gnoc chat conversations, so it
+  never changes the goal of a chat open in your terminal. (`/resume` and `/sessions` work inside a session.)
+- Keep or revert per hunk in the Changes view (it is read-only today; `/undo` reverts gnoc's last writes).
 - Phone access over your network.
+
+## Cutting a release
+
+For maintainers. One command builds the four packages, signs the manifest with the GreyNOC release key (the one
+that signs gnoc chat; its passphrase is asked for at the terminal, so nothing unattended can sign) and publishes:
+
+```bash
+python3 release.py --site --github --notes "one line about what changed"
+```
+
+`--site` swaps the folder the website serves `/gnoc-code` from (`GNOC_CODE_SITE_DIR`); the website checks the
+signature and every hash itself before it offers anything. `--github` attaches the same files to the GitHub
+release `v<version>`. A version that is not newer than the published one is refused, so raise `VERSION` and add
+a `CHANGELOG.md` entry first. `python3 release.py verify` checks a signed folder.
 
 ## Uninstall
 
@@ -138,6 +194,7 @@ gnoc code 0.1 is the first release. These are planned:
   sessions too).
 - **.deb**: `sudo apt remove gnoc-code`.
 - **Windows**: Settings > Apps > gnoc code > Uninstall.
+- **Windows, portable**: delete the folder.
 
 Uninstalling gnoc code never removes gnoc chat, its workspace (`~/.gnoc`) or its keys (`~/.config/gnoc`).
 

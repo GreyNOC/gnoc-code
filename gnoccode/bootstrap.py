@@ -33,6 +33,10 @@ MANIFEST_MAX = 64 * 1024
 PACKAGE_MAX = 512 * 1024 * 1024
 UA = "gnoc-code-setup"
 VERSION_RE = re.compile(r"^\d{4}\.\d{1,2}\.\d{1,2}(\.\d+)?$|^\d+\.\d+\.\d+$")
+# The oldest gnoc chat release this gnoc code was run against. A signature says a release is GreyNOC's, not that
+# it is current: an older signed release, with a defect since fixed, served again from the download address would
+# verify. Nothing older than this is installed by the first run.
+MIN_GNOC_CHAT = "2026.11.27.1"
 
 
 class SetupError(Exception):
@@ -225,6 +229,10 @@ def signed_manifest():
         raise SetupError("the release manifest is signed but is not JSON") from None
     if not isinstance(m, dict) or m.get("name") != "gnoc-chat" or not VERSION_RE.match(str(m.get("version", ""))):
         raise SetupError("the release manifest is signed but is not a gnoc chat release")
+    got = _vtuple(m["version"])
+    if got and got[0] >= 2000 and got < _vtuple(MIN_GNOC_CHAT):      # dated versions only: 2026.11.30
+        raise SetupError(f"the download page offers gnoc chat {m['version']}, which is older than the oldest "
+                         f"release this gnoc code works with ({MIN_GNOC_CHAT}); nothing was downloaded")
     return m
 
 

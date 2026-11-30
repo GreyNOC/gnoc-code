@@ -14,7 +14,8 @@
   };
   const S = { sessions: [], current: null, es: null, seq: 0, view: "empty", tab: "changes", state: null,
               turn: null, asks: new Map(), status: "idle", turnStarted: 0, timer: null, mode: "ask", home: "",
-              plan: null, browse: null, recentCount: 0 };
+              plan: null, browse: null, recentCount: 0, commands: [], info: {}, menu: [], menuAt: 0,
+              ended: new Set() };
 
   // ------------------------------------------------------------------ the API
   async function api(method, path, body) {
@@ -117,6 +118,7 @@
     } catch { return; }
     S.sessions = S.state.sessions || [];
     S.home = S.state.home || "";
+    S.commands = Array.isArray(S.state.commands) ? S.state.commands : [];
     $("appVersion").textContent = S.state.version;
     $("engineNote").textContent = S.state.engine && S.state.engine.gnoc_chat ? `gnoc chat ${S.state.engine.gnoc_chat}` : "";
     renderSessions();
@@ -131,10 +133,11 @@
     S.seq = 0;
     S.turn = null;
     S.asks.clear();
+    S.ended.clear();
     S.status = s.status === "starting" ? "working" : s.status;
     $("transcript").replaceChildren();
     setMode(s.mode || "ask", false);
-    $("modelLabel").textContent = s.model || "";
+    applyInfo(Object.assign({ model: s.model || "" }, s.info || {}));
     const where = $("where");
     where.replaceChildren(el("span", "repo", base(s.repo)));
     renderSessions();
@@ -227,13 +230,13 @@
   function onEvent(ev) {
     switch (ev.t) {
       case "user": {
-        const box = el("div", "you");
+        const box = el("div", ev.cmd ? "you cmd" : "you");
         box.append(promptLine(), el("p", null, ev.text));
         append(box);
         break;
       }
       case "turn_start":
-        newTurn();
+        newTurn().cmd = Boolean(ev.cmd);
         S.turnStarted = ev.ts || Date.now() / 1000;
         S.status = "working";
         break;
@@ -253,10 +256,23 @@
         append(a);
         break;
       }
+      case "output": {
+        // What a slash command printed, as text. It is the same text as the turn's terminal output, so that
+        // fold is hidden unless the command also ran tools.
+        append(el("pre", "output", String(ev.text || "")));
+        if (S.turn) S.turn.quiet = true;
+        break;
+      }
+      case "status": applyInfo(ev); break;
+      case "import":
+        append(lineNode(`Imported ${ev.name} (${size(ev.bytes)}) into this session's folder.`));
+        loadChanges();
+        break;
       case "turn_end":
+        S.ended.add(ev.id);
         if (S.turn) {
           if (S.turn.card) closeCard(S.turn.card);
-          if (!S.turn.pre.textContent) S.turn.raw.hidden = true;
+          if (!S.turn.pre.textContent || (S.turn.quiet && !S.turn.cards.childElementCount)) S.turn.raw.hidden = true;
         }
         if (ev.note) append(lineNode(ev.note));
         S.turn = null;
@@ -275,7 +291,7 @@
         S.status = "idle";
         break;
       case "ready":
-        if (ev.model) $("modelLabel").textContent = ev.model;
+        if (ev.model) applyInfo(Object.assign({}, S.info, { model: ev.model }));
         break;
       case "mode": setMode(ev.mode, false); break;
       default: break;
@@ -405,14 +421,75 @@
   }
 
   // ------------------------------------------------------------------ side panel, changes, settings
+  const size = (n) => (n >= 1 << 20 ? `${(n / (1 << 20)).toFixed(1)} MB` : n >= 1024 ? `${Math.round(n / 1024)} kB` : `${n} bytes`);
+  const count = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(n));
+  const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+
+  // What the worker says about the conversation (a "status" event, or the copy the server kept): the model, how
+  // full the context is, plan mode and the plan. Every part is optional: an older gnoc chat reports fewer.
+  function applyInfo(info) {
+    S.info = info && typeof info === "object" ? info : {};
+    const s = S.sessions.find((x) => x.id === S.current);
+    if (s && S.info.model) s.model = String(S.info.model);
+    $("modelLabel").textContent = S.info.model ? String(S.info.model) : "";
+    const ctx = num(S.info.ctx);
+    $("ctxLabel").textContent = ctx === null ? "" : `context ${ctx}%`;
+    $("planBtn").setAttribute("aria-pressed", String(S.info.plan_mode === true));
+    renderPlan();
+    if (s) renderInfo(s);
+  }
+
+  function renderPlan() {
+    const box = $("tabPlan");
+    box.replaceChildren();
+    const kv = (k, v) => { const d = el("div", "kv"); d.append(el("b", null, k), el("span", null, v)); box.append(d); };
+    if (S.info.plan_mode === true) box.append(el("p", "fine", "Plan mode is on: gnoc proposes a plan for each message and waits for your go-ahead."));
+    if (S.info.goal) kv("Standing goal", String(S.info.goal));
+    const plan = S.info.plan;
+    if (!plan || !Array.isArray(plan.steps) || !plan.steps.length) {
+      box.append(el("p", "fine", "No plan yet. Type /plan and what you want, or press Plan first to have every message planned before anything changes."));
+      return;
+    }
+    kv("Plan", String(plan.goal || ""));
+    const done = plan.steps.filter((x) => x.status === "done").length;
+    box.append(el("p", "fine", `${done} of ${plan.steps.length} steps done`));
+    const list = el("ol", "steps");
+    for (const st of plan.steps) {
+      const state = ["done", "doing", "skipped"].includes(st.status) ? st.status : "pending";
+      const li = el("li", state);
+      li.append(el("span", "box", state === "done" ? "[x]" : state === "doing" ? "[>]" : state === "skipped" ? "[-]" : "[ ]"),
+        el("span", null, String(st.action || "")));
+      list.append(li);
+    }
+    box.append(list);
+    const go = el("button", "btn", "Work the plan");
+    go.type = "button";
+    go.addEventListener("click", () => sendText("/plan go"));
+    box.append(go);
+  }
+
   function renderInfo(s) {
     const box = $("tabInfo");
     box.replaceChildren();
     const kv = (k, v) => { const d = el("div", "kv"); d.append(el("b", null, k), el("span", null, v)); box.append(d); };
     kv("Folder", tilde(s.repo));
     kv("Model", s.model || "set when gnoc starts");
+    const ctx = num(S.info.ctx);
+    if (ctx !== null) {
+      kv("Context", `${ctx}% full`);
+      const m = el("div", `meter${ctx >= 80 ? " high" : ""}`);
+      m.append(el("i", `w${Math.round(ctx / 5) * 5}`));
+      box.append(m);
+    }
+    const u = S.info.usage;
+    if (u && num(u.calls)) {
+      kv("Tokens this run", `${count(num(u.in) || 0)} in, ${count(num(u.out) || 0)} out, ${u.calls} model call${u.calls === 1 ? "" : "s"}`);
+    }
+    if (S.info.effort) kv("Effort", String(S.info.effort));
+    if (S.info.offline === true) kv("Offline", "On: nothing leaves this computer");
+    if (num(S.info.messages) !== null) kv("Messages in this conversation", String(S.info.messages));
     kv("Started", s.created ? new Date(s.created * 1000).toLocaleString() : "");
-    box.append(el("p", "fine", "This session has its own gnoc chat state, so its goal and settings never change the chat open in your terminal."));
+    box.append(el("p", "fine", "This session has its own gnoc chat conversation and goal, so it never changes the chat open in your terminal. The model choice is gnoc chat's own setting, shared with the terminal."));
   }
 
   let lastChanges = null;
@@ -429,12 +506,13 @@
     where.querySelector(".branch")?.remove();
     if (!c.git) { box.append(el("p", "fine", "This folder is not a git repository, so there is nothing to compare.")); return; }
     if (c.branch) where.append(el("span", "branch", c.branch));
+    if (c.note) { box.append(el("p", "fine", `${c.note}.`)); return; }
     if (!c.files.length) { box.append(el("p", "fine", "No changes against the last commit.")); return; }
     box.append(el("p", "fine", `${c.files.length} file${c.files.length === 1 ? "" : "s"} changed`));
     const list = el("div", "flist");
     for (const f of c.files.slice(0, 200)) {
       const r = el("div");
-      r.append(el("span", "st", f.state.trim() || "M"), el("span", null, f.path));
+      r.append(el("span", "st", f.state.trim() || "M"), el("span", null, f.from ? `${f.from} -> ${f.path}` : f.path));
       list.append(r);
     }
     const open = el("button", "btn", "Review the diff");
@@ -645,18 +723,133 @@
     $("repoPath").focus();
   }
 
+  // ------------------------------------------------------------------ the command menu
+  // Typing "/" lists the commands this window runs (the server's list, from gnoccode/slash.py). Up and Down move,
+  // Tab or Enter completes the name, Escape closes. A command is sent like a message; the server refuses the ones
+  // that stay in gnoc chat's terminal and says why.
+  function closeMenu() {
+    S.menu = [];
+    $("cmdMenu").hidden = true;
+    $("cmdMenu").replaceChildren();
+    $("input").removeAttribute("aria-activedescendant");
+  }
+  function pickCommand(c) {
+    const input = $("input");
+    input.value = `/${c.name} `;
+    closeMenu();
+    input.focus();
+  }
+  function updateMenu() {
+    const v = $("input").value;
+    const m = /^\/([a-z0-9?_-]*)$/i.exec(v);
+    if (!m || !S.commands.length) { closeMenu(); return; }
+    const typed = m[1].toLowerCase();
+    S.menu = S.commands.filter((c) => c.name.startsWith(typed)).slice(0, 40);
+    if (!S.menu.length) { closeMenu(); return; }
+    S.menuAt = Math.min(S.menuAt, S.menu.length - 1);
+    const box = $("cmdMenu");
+    box.replaceChildren();
+    S.menu.forEach((c, i) => {
+      const b = el("button", "opt");
+      b.type = "button";
+      b.id = `cmd-${i}`;
+      b.setAttribute("role", "option");
+      b.setAttribute("aria-selected", String(i === S.menuAt));
+      b.append(el("span", "u", c.usage), el("span", "a", c.about));
+      b.addEventListener("click", () => pickCommand(c));
+      box.append(b);
+    });
+    box.hidden = false;
+    $("input").setAttribute("aria-activedescendant", `cmd-${S.menuAt}`);
+    const cur = box.children[S.menuAt];
+    if (cur && cur.scrollIntoView) cur.scrollIntoView({ block: "nearest" });
+  }
+  function menuKey(e) {
+    if (!S.menu.length) return false;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      S.menuAt = (S.menuAt + (e.key === "ArrowDown" ? 1 : S.menu.length - 1)) % S.menu.length;
+      updateMenu();
+      return true;
+    }
+    if (e.key === "Escape") { e.preventDefault(); closeMenu(); return true; }
+    if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey && !e.isComposing)) {
+      const c = S.menu[S.menuAt];
+      // Enter on a name typed in full sends it; anything shorter is completed first
+      if (e.key === "Enter" && $("input").value.trim().toLowerCase() === `/${c.name}`) return false;
+      e.preventDefault();
+      pickCommand(c);
+      return true;
+    }
+    return false;
+  }
+
+  // ------------------------------------------------------------------ importing files
+  // The + link opens the system's file picker. Each file picked is copied into the session's folder (the server
+  // never replaces a file: a taken name gets " (2)") and named in the message box as an @mention, which is how
+  // gnoc chat attaches a file to a message. One at a time, so a refusal names the file it is about.
+  const IMPORT_MAX = 32 * 1024 * 1024;
+  async function importFiles(files) {
+    const id = S.current;
+    if (!id || !files.length) return;
+    const link = $("importLink");
+    link.setAttribute("aria-disabled", "true");
+    const done = [];
+    for (const f of files) {
+      if (id !== S.current) break;
+      if (f.size > IMPORT_MAX) { append(lineNode(`${f.name} is larger than 32 MB, the most one import takes.`, true)); continue; }
+      try {
+        const res = await fetch(`/api/sessions/${id}/files?name=${encodeURIComponent(f.name)}`, {
+          method: "POST", credentials: "same-origin", cache: "no-store",
+          headers: { "X-Gnoc-Code": "1", "Content-Type": "application/octet-stream" }, body: f,
+        });
+        let data = {};
+        try { data = await res.json(); } catch { data = {}; }
+        if (res.status === 401) { showGate(data.error); return; }
+        if (!res.ok) throw new Error(data.error || `the import failed (${res.status})`);
+        done.push(data.name);
+      } catch (e) {
+        append(lineNode(`${f.name}: ${e.message}`, true));
+      }
+    }
+    link.removeAttribute("aria-disabled");
+    if (!done.length || id !== S.current) return;
+    // a name with a space in it cannot be an @mention; it is named in words and gnoc finds it in the folder
+    const mentions = done.map((n) => (/\s/.test(n) ? `"${n}"` : `@${n}`)).join(" ");
+    const input = $("input");
+    input.value = `${input.value}${input.value && !/\s$/.test(input.value) ? " " : ""}${mentions} `;
+    input.focus();
+  }
+
+  async function sendText(text) {
+    if (!S.current) return;
+    try {
+      markSent(await api("POST", `/api/sessions/${S.current}/message`, { text }));
+    } catch (e) {
+      append(lineNode(e.message, true));
+    }
+  }
+
+  // A command can finish before the request that sent it returns: its turn_end is already here on the event
+  // stream. Only a turn that has not ended yet makes the window say Working.
+  function markSent(r) {
+    if (r && S.ended.has(r.id)) { updateStatus(); refreshState(); return; }
+    S.status = "working";
+    S.turnStarted = Date.now() / 1000;
+    updateStatus();
+    refreshState();
+  }
+
   async function send() {
     const input = $("input");
     const text = input.value;
     if (!text.trim() || !S.current) return;
+    closeMenu();
     $("sendBtn").disabled = true;
     try {
-      await api("POST", `/api/sessions/${S.current}/message`, { text });
+      const r = await api("POST", `/api/sessions/${S.current}/message`, { text });
       input.value = "";
-      S.status = "working";
-      S.turnStarted = Date.now() / 1000;
-      updateStatus();
-      refreshState();
+      markSent(r);
     } catch (e) {
       append(lineNode(e.message, true));
       $("sendBtn").disabled = false;
@@ -708,8 +901,19 @@
     });
     $("composer").addEventListener("submit", (e) => { e.preventDefault(); send(); });
     $("input").addEventListener("keydown", (e) => {
+      if (menuKey(e)) return;
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
     });
+    $("input").addEventListener("input", () => { S.menuAt = 0; updateMenu(); });
+    $("input").addEventListener("blur", () => setTimeout(closeMenu, 150));   // after a click on an option lands
+    $("importLink").addEventListener("click", (e) => { e.preventDefault(); $("importInput").click(); });
+    $("importInput").addEventListener("change", (e) => {
+      const files = [...e.target.files];
+      e.target.value = "";            // so picking the same file again is still a change
+      importFiles(files);
+    });
+    $("planBtn").addEventListener("click", () => sendText(S.info.plan_mode === true ? "/plan off" : "/plan on"));
+    $("modelLabel").addEventListener("click", () => sendText("/model"));
     $("stopBtn").addEventListener("click", () => api("POST", `/api/sessions/${S.current}/interrupt`, {}).catch(() => {}));
     for (const b of document.querySelectorAll(".mode")) b.addEventListener("click", () => setMode(b.dataset.mode));
     for (const t of document.querySelectorAll(".tab")) {
@@ -717,6 +921,7 @@
         S.tab = t.dataset.tab;
         for (const x of document.querySelectorAll(".tab")) x.setAttribute("aria-selected", String(x === t));
         $("tabChanges").hidden = S.tab !== "changes";
+        $("tabPlan").hidden = S.tab !== "plan";
         $("tabInfo").hidden = S.tab !== "info";
       });
     }

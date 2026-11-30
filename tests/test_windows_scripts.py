@@ -66,7 +66,7 @@ class WindowsScripts(unittest.TestCase):
     def test_ascii_only(self):
         # Windows PowerShell 5.1 reads a BOM-less file as the ANSI code page: a UTF-8 dash or quote becomes a
         # different character, and a curly quote is a string delimiter to it.
-        for name in PS1 + ["Install gnoc code.cmd", "install-in-wsl.sh"]:
+        for name in PS1 + ["Install gnoc code.cmd", "gnoc code portable.cmd", "install-in-wsl.sh"]:
             open(os.path.join(WIN, name), "rb").read().decode("ascii")
 
     def test_brackets_and_quotes_balance(self):
@@ -113,6 +113,42 @@ class WindowsScripts(unittest.TestCase):
                 if re.search(r"(&|\{) *wsl\.exe", ln):
                     for single in re.findall(r"'([^']*)'", ln):
                         self.assertNotIn('"', single, ln)
+
+    def test_portable_mode_never_escapes_a_path_it_only_refuses(self):
+        """The portable folder's path goes inside single quotes on a bash line, inside double quotes on a Windows
+        command line. The launcher refuses a path holding anything either layer would read, and builds the
+        command in one place."""
+        ps = read("gnoc-code.ps1")
+        self.assertIn("""'[\\x00-\\x1f''"`$!\\\\]'""", ps)
+        self.assertEqual(ps.count("$script:gnocCode = "), 1)
+        self.assertIn("""$script:gnocCode = "sh '$got/gnoc-code'\"""", ps)
+        # installed mode's command is the one constant; every use goes through the variable
+        self.assertEqual(ps.count("$HOME/.local/bin/gnoc-code"), 1)
+        for ln in code_lines(ps):
+            if "gnoc-code setup" in ln or "serve --no-open" in ln or "url --no-start" in ln:
+                self.assertIn("$gnocCode", ln, ln)
+        cmd = read("gnoc code portable.cmd")
+        self.assertIn('if not exist "%~dp0app\\gnoc-code" goto inzip', cmd)
+        self.assertIn("-ExecutionPolicy Bypass -WindowStyle Hidden -File", cmd)
+        self.assertNotIn("install", cmd.lower().replace("nothing is installed", ""))
+
+    def test_a_sentence_from_wsl_is_never_taken_for_a_distribution(self):
+        """With no distribution, `wsl --list --quiet` prints a sentence saying so. Read as a name, it sent the
+        installer to "a distribution name this installer cannot use" instead of offering to install WSL."""
+        ps = read("install-windows.ps1")
+        self.assertIn("$listed = @(Quiet { wsl.exe --list --quiet })", ps)
+        self.assertIn("if ($LASTEXITCODE -eq 0) {", ps)
+        listing = ps[ps.index("$listed = @("):ps.index("if ($distros.Count -eq 0)")]
+        self.assertIn("-match '^[A-Za-z0-9._-]+$'", listing)
+        launcher = read("gnoc-code.ps1")
+        self.assertIn("-match '^[A-Za-z0-9._-]+$' })", launcher)
+
+    def test_a_launch_beside_another_takes_the_others_server(self):
+        """Only one server runs on a data folder: a second launch's own server steps aside at once, so the
+        launcher must look for the link once more before it says gnoc code did not start."""
+        ps = read("gnoc-code.ps1")
+        self.assertRegex(ps, r"if \(-not \$url\) \{ Start-Sleep -Milliseconds 500; \$url = Url -Loud \}\s+if \(-not \$url\) \{")
+        self.assertNotIn("$null = Url -Loud", ps)
 
     def test_installer_never_closes_silently(self):
         ps = read("install-windows.ps1")

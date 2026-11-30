@@ -71,7 +71,10 @@ if [ "$DESKTOP" = 1 ]; then
   if [ "$DRY" = 1 ]; then
     say "  [dry run] write $APPS/gnoc-code.desktop"
   else
-    sed "s|^Exec=.*|Exec=$BIN/gnoc-code|" "$DEST/gnoc-code.desktop" > "$APPS/gnoc-code.desktop"
+    # The command, quoted the way the desktop entry format asks (a path with a space, or with a character sed
+    # would read as its own, must still launch): written by awk from a variable, never spliced into a pattern.
+    awk -v cmd="$BIN/gnoc-code" 'function q(s) { gsub(/[\\"`$]/, "\\\\&", s); return "\"" s "\"" }
+         /^Exec=/ { print "Exec=" q(cmd); next } { print }' "$DEST/gnoc-code.desktop" > "$APPS/gnoc-code.desktop"
     chmod 0644 "$APPS/gnoc-code.desktop"
   fi
   command -v update-desktop-database >/dev/null 2>&1 && act update-desktop-database -q "$APPS" || true

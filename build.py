@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Build gnoc code's release packages into dist/.
 
-    python3 build.py            Linux tarball, Debian package, Windows zip, SHA256SUMS.txt, manifest.json
+    python3 build.py            Linux tarball, Debian package, Windows installer zip, Windows portable zip,
+                                SHA256SUMS.txt, manifest.json
 
 The builds are reproducible: entries are sorted, owners and times are fixed (SOURCE_DATE_EPOCH, default the
 release date in CHANGELOG.md), and gzip carries no name or time, so the same tree gives byte-identical files
@@ -257,6 +258,60 @@ def build_windows(tarball):
     return name
 
 
+# The portable zip runs gnoc code from its own "app" folder, through WSL, and installs nothing on the Windows side.
+# The Linux installer's files have no use there.
+PORTABLE_SKIP = {"install.sh", "uninstall.sh", "gnoc-code.desktop", "gnoc-code.png"}
+
+
+def build_portable(files):
+    name = f"gnoc-code-{VERSION}-windows-portable.zip"
+    win = os.path.join(ROOT, "windows")
+    top = f"gnoc-code-{VERSION}-windows-portable"
+    readme = (f"gnoc code {VERSION} for Windows 10 and 11, portable\n\n"
+              "1. Right-click the zip and choose Extract All (if you have not already).\n"
+              "2. Double-click \"gnoc code.cmd\" in the extracted folder.\n\n"
+              "Nothing is installed on Windows: no Start menu entry, no registry key, no files outside this\n"
+              "folder. Keep the folder wherever you like (a path under C:\\Users works best) and open gnoc code\n"
+              "from it each time.\n\n"
+              "gnoc code runs inside WSL (Windows Subsystem for Linux), where gnoc chat runs. The portable\n"
+              "package does not install WSL. If WSL is not set up, open PowerShell and run\n"
+              "    wsl --install -d Ubuntu\n"
+              "then restart Windows and open Ubuntu once from the Start menu. (The installer package,\n"
+              f"gnoc-code-{VERSION}-windows.zip, does this for you.) Python 3.10 or newer is needed inside WSL;\n"
+              "Ubuntu 22.04 and newer have it.\n\n"
+              "The first time it opens, gnoc code's setup runs in a window and asks before it installs anything\n"
+              "inside WSL (gnoc chat, if it is not there yet).\n\n"
+              "What it keeps, all inside WSL and none of it in this folder: your sessions, in\n"
+              "~/.local/share/gnoc-code. This folder holds only launcher-log.txt and distro.txt (the WSL\n"
+              "distribution it uses).\n\n"
+              "To remove it: delete this folder. To delete your sessions too, run in PowerShell\n"
+              "    wsl rm -rf ~/.local/share/gnoc-code\n\n"
+              "app\\README.md has everything else, including how gnoc code keeps you safe.\n")
+    cmd = open(os.path.join(win, "gnoc code portable.cmd"), encoding="utf-8").read().replace("@VERSION@", VERSION)
+    items = [
+        ("gnoc code.cmd", _crlf(cmd), 0o644),
+        ("gnoc-code.ps1", _crlf(open(os.path.join(win, "gnoc-code.ps1")).read()), 0o644),
+        ("gnoc-code.ico", open(os.path.join(ROOT, "web", "owl.ico"), "rb").read(), 0o644),
+        ("VERSION", (VERSION + "\n").encode(), 0o644),
+        ("LICENSE.txt", _crlf(open(os.path.join(ROOT, "LICENSE")).read()), 0o644),
+        ("README-Portable.txt", _crlf(readme), 0o644),
+    ]
+    # the app itself runs in Linux: every byte as it is in the Linux package, LF line ends included
+    for rel, full in files:
+        if rel in PORTABLE_SKIP:
+            continue
+        items.append((f"app/{rel}", open(full, "rb").read(), _mode(rel)))
+    stamp = time.gmtime(EPOCH)[:6]
+    with zipfile.ZipFile(os.path.join(DIST, name), "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        for fname, blob, mode in sorted(items):
+            zi = zipfile.ZipInfo(f"{top}/{fname}", date_time=stamp)
+            zi.external_attr = (stat.S_IFREG | mode) << 16
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            zi.create_system = 3
+            zf.writestr(zi, blob)
+    return name
+
+
 def main():
     if os.path.isdir(DIST):
         shutil.rmtree(DIST)
@@ -265,10 +320,11 @@ def main():
     tarball = build_tarball(files)
     deb = build_deb(files)
     win = build_windows(tarball)
+    portable = build_portable(files)
     manifest = {"name": "gnoc-code", "version": VERSION, "built": time.strftime("%Y-%m-%d", time.gmtime(EPOCH)),
                 "files": {}}
     sums = []
-    for kind, fname in (("linux", tarball), ("deb", deb), ("windows", win)):
+    for kind, fname in (("linux", tarball), ("deb", deb), ("windows", win), ("windows-portable", portable)):
         blob = open(os.path.join(DIST, fname), "rb").read()
         digest = hashlib.sha256(blob).hexdigest()
         manifest["files"][kind] = {"file": fname, "bytes": len(blob), "sha256": digest}

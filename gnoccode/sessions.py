@@ -14,13 +14,17 @@ import subprocess
 import threading
 import time
 
-from . import paths
+from . import paths, slash
 
 WORKER_IDLE_S = 30 * 60
+WORKER_START_S = 180          # a worker that has not said "ready" by then is stopped: it never will
 EVENTS_KEEP = 20_000          # events kept in memory per session; the log on disk keeps everything
 LOG_MAX_BYTES = 64 << 20      # one session's event log; past this the oldest half is dropped
 TITLE_MAX = 80
+IMPORT_MAX_BYTES = 32 << 20   # one imported file
 ID_RE = re.compile(r"^[0-9a-f]{16}$")
+STATUS_KEYS = ("model", "ctx", "plan_mode", "effort", "offline", "chat_mode", "conversation", "messages", "usage",
+               "plan", "goal")
 SYSTEM_ROOTS = ("/", "/etc", "/usr", "/var", "/opt", "/proc", "/sys", "/dev", "/root", "/boot", "/bin",
                 "/sbin", "/lib", "/lib64", "/run", "/srv", "/tmp")
 
@@ -31,6 +35,10 @@ class SessionError(Exception):
 
 class NotFoundError(SessionError):
     pass
+
+
+class ImportCut(SessionError):
+    """An import whose bytes did not all arrive: the connection cannot be used for another request."""
 
 
 class MissingFolder(SessionError):
@@ -49,10 +57,29 @@ NEW_LEVELS_MAX = 4        # folders one request may create below the deepest one
 DEFAULT_NAME = "gnoc-%Y-%m-%d-%H%M"
 
 
+# Places under a system tree that are people's own: a home that lives in /var (Fedora Silverblue and Kinoite keep
+# /home as a link to /var/home), removable drives the desktop mounts for you, and the per-user runtime folder.
+OWN_PLACES = re.compile(r"/var/home/[^/]+/.+|/run/media/[^/]+/[^/]+(/.*)?|/run/user/\d+/.+")
+# Trees where a project folder a few levels down is ordinary (/opt/work/site, /srv/www/site): the tree and its
+# first level stay off limits, deeper folders are a person's choice.
+SHARED_TREES = ("/opt", "/srv")
+
+
 def _system(real):
     """/, /home, the OS trees, /mnt and a whole drive under it (/mnt/c): never a project folder. gnoc chat refuses /,
-    /home and the OS trees as well."""
-    return (real in SYSTEM_ROOTS or real in ("/home", "/mnt") or bool(re.fullmatch(r"/mnt/[^/]+", real))
+    /home and the OS trees as well. Your own home is never a system folder wherever it really is, and neither is
+    anything under it: 0.1 refused every folder on a system whose home is under /var."""
+    home = os.path.realpath(os.path.expanduser("~"))
+    if home not in ("/", "", "/home", "/var/home") and home not in SYSTEM_ROOTS and (
+            real == home or real.startswith(home + "/")):
+        return False
+    if OWN_PLACES.fullmatch(real):
+        return False
+    for tree in SHARED_TREES:
+        if real.startswith(tree + "/"):
+            return real.count("/") < 3          # /opt/work is refused, /opt/work/site is a project
+    return (real in SYSTEM_ROOTS or real in ("/home", "/mnt", "/var/home", "/run/media")
+            or bool(re.fullmatch(r"/mnt/[^/]+", real))
             or any(real.startswith(r + "/") for r in SYSTEM_ROOTS if r not in ("/", "/tmp")))
 
 
@@ -69,7 +96,19 @@ def check_repo(path):
         raise SessionError("That folder does not exist.")
     if _system(real):
         raise SessionError("gnoc code does not open system folders. Pick a project folder.")
+    if not _utf8(real):
+        raise SessionError("That folder's name is not valid UTF-8 text. Rename it, then pick it again.")
     return real
+
+
+def _utf8(text):
+    """Linux lets a name be any bytes; Python carries the odd ones as lone surrogates, which JSON, the window and
+    gnoc chat's own state files cannot hold."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def check_name(name):
@@ -218,7 +257,7 @@ def browse(text):
     try:
         with os.scandir(real) as it:
             for e in it:
-                if e.name.startswith("."):
+                if e.name.startswith(".") or not _utf8(e.name):
                     continue
                 try:
                     if e.is_dir():
@@ -244,6 +283,44 @@ def clean_title(text):
     return (t[: TITLE_MAX - 1] + "…") if len(t) > TITLE_MAX else t
 
 
+def _kill_group(proc, grace=3.0):
+    """End everything in a worker's process group: TERM, a moment, then KILL. The worker is the group's leader
+    (start_new_session), so the group id is its pid."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(proc.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            return
+        if sig == signal.SIGTERM:
+            deadline = time.time() + grace
+            while time.time() < deadline:
+                try:
+                    os.killpg(proc.pid, 0)
+                except (ProcessLookupError, PermissionError):
+                    return
+                if proc.poll() is not None and not _group_alive(proc.pid):
+                    return
+                time.sleep(0.05)
+
+
+def _group_alive(pgid):
+    """True while any process other than a zombie is left in the group."""
+    try:
+        for name in os.listdir("/proc"):
+            if not name.isdigit():
+                continue
+            try:
+                with open(f"/proc/{name}/stat", encoding="ascii", errors="replace") as fh:
+                    rest = fh.read().rsplit(")", 1)[1].split()
+            except (OSError, IndexError):
+                continue
+            if len(rest) > 2 and rest[0] != "Z" and rest[2] == str(pgid):
+                return True
+    except OSError:
+        return True
+    return False
+
+
 class Session:
     def __init__(self, sup, meta):
         self.sup = sup
@@ -253,11 +330,16 @@ class Session:
         self.seq = 0
         self.cv = threading.Condition()
         self.proc = None
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.last_used = time.time()
         self.status = "idle"
         self.pending = {}       # approval id -> event
         self.model = meta.get("model", "")
+        self.ready = False          # the running worker has said "ready"
+        self.started = 0.0          # when it was started
+        self.open_turn = None       # the turn the worker is in, if any
+        self.sending = False        # a message is being handed to the worker
+        self.info = {}
         self._load_events()
 
     # ------------------------------------------------------------------ the event log
@@ -271,7 +353,7 @@ class Session:
 
     def _load_events(self):
         try:
-            with open(self.log_path, encoding="utf-8") as fh:
+            with open(self.log_path, encoding="utf-8", errors="replace") as fh:
                 for line in fh:
                     try:
                         ev = json.loads(line)
@@ -280,8 +362,11 @@ class Session:
                     if isinstance(ev, dict) and isinstance(ev.get("seq"), int):
                         self.events.append(ev)
                         self.seq = max(self.seq, ev["seq"])
+                        if ev.get("t") == "status":
+                            self.info = {k: ev[k] for k in STATUS_KEYS if k in ev}
         except OSError:
             pass
+        self.events.sort(key=lambda e: e["seq"])     # a log written before 0.2 could hold two lines out of order
         self.events = self.events[-EVENTS_KEEP:]
         # A turn or an approval that was open when gnoc code last stopped is not open now.
         open_turn = None
@@ -294,28 +379,30 @@ class Session:
             self._append({"t": "turn_end", "id": open_turn, "ok": False, "note": "gnoc code stopped during this turn"})
 
     def _append(self, ev):
+        # One lock for the number, the list and the file: an event is on disk in the order of its number (the
+        # reader thread and a request thread both append), and trimming cannot lose a line written beside it.
         with self.cv:
             self.seq += 1
             ev = dict(ev, seq=self.seq)
             self.events.append(ev)
             if len(self.events) > EVENTS_KEEP:
                 del self.events[: len(self.events) - EVENTS_KEEP]
+            try:
+                paths.ensure(self.dir)
+                with open(self.log_path, "a", encoding="utf-8", errors="replace") as fh:
+                    fh.write(json.dumps(ev, ensure_ascii=False) + "\n")
+                if os.path.getsize(self.log_path) > LOG_MAX_BYTES:
+                    self._trim_log()
+            except OSError:
+                pass        # a full disk loses the log line, never the turn: the event is still in memory
             self.cv.notify_all()
-        try:
-            paths.ensure(self.dir)
-            with open(self.log_path, "a", encoding="utf-8") as fh:
-                fh.write(json.dumps(ev, ensure_ascii=False) + "\n")
-            if os.path.getsize(self.log_path) > LOG_MAX_BYTES:
-                self._trim_log()
-        except OSError:
-            pass
         return ev
 
     def _trim_log(self):
-        with open(self.log_path, encoding="utf-8") as fh:
+        with open(self.log_path, encoding="utf-8", errors="replace") as fh:
             lines = fh.readlines()
         tmp = self.log_path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
+        with open(tmp, "w", encoding="utf-8", errors="replace") as fh:
             fh.writelines(lines[len(lines) // 2:])
         os.replace(tmp, self.log_path)
 
@@ -337,7 +424,10 @@ class Session:
         env["PYTHONUNBUFFERED"] = "1"
         env["PATH"] = os.path.dirname(python) + os.pathsep + env.get("PATH", "")
         env.pop("PYTHONPATH", None)
-        log = open(os.path.join(paths.ensure(paths.log_dir()), f"worker-{self.id}.log"), "ab")
+        try:
+            log = paths.open_log(os.path.join(paths.log_dir(), f"worker-{self.id}.log"))
+        except OSError as e:
+            raise SessionError(f"gnoc code could not write its log: {e.strerror or e}.") from None
         try:
             # -I: the session folder is the worker's working directory and is untrusted; isolated mode keeps it,
             # PYTHONPATH and user site-packages off the import path. gnoc chat's own venv packages stay on it.
@@ -346,8 +436,15 @@ class Session:
                  "--app", app, "--state", state, "--repo", self.meta["repo"]],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, cwd=self.meta["repo"], env=env,
                 start_new_session=True, close_fds=True)
+        except OSError as e:
+            # the folder was deleted or renamed, or gnoc chat's Python is gone: say so (0.1 dropped the request)
+            what = "This session's folder is no longer there" if not os.path.isdir(self.meta["repo"]) \
+                else f"gnoc could not be started ({e.strerror or e})"
+            raise SessionError(f"{what}. Start a new session, or run  gnoc-code doctor  in a terminal.") from None
         finally:
             log.close()
+        self.ready = False
+        self.started = time.time()
         self.status = "starting"
         threading.Thread(target=self._read, args=(self.proc,), name=f"gnoc-code-read-{self.id}", daemon=True).start()
         if self.meta.get("mode", "ask") != "ask":
@@ -358,6 +455,25 @@ class Session:
             if self.proc is None or self.proc.poll() is not None:
                 self._start()
             self.last_used = time.time()
+
+    def reap(self, now):
+        """Stop the worker when it has sat idle for WORKER_IDLE_S, or was started and never became ready. Decided
+        under the session's lock, the one message() holds, so a message that is arriving is never the one whose
+        worker is taken away."""
+        with self.lock:
+            p = self.proc
+            if p is None or p.poll() is not None:
+                return
+            stuck = not self.ready and now - self.started > WORKER_START_S
+            idle = self.status == "idle" and now - self.last_used > WORKER_IDLE_S
+            if not (stuck or idle):
+                return
+            if stuck:
+                self._append({"t": "error", "text": "gnoc chat did not start within "
+                                                    f"{WORKER_START_S // 60} minutes, so it was stopped. "
+                                                    "Run  gnoc-code doctor  in a terminal to see why."})
+            p = self._detach()      # decided and let go of in one step (the lock is re-entrant)
+        self._end(p)
 
     def _send(self, msg):
         p = self.proc
@@ -379,21 +495,42 @@ class Session:
             if not isinstance(ev, dict) or not isinstance(ev.get("t"), str):
                 continue
             self._on_worker_event(ev)
+        # The worker closed its end, so it is gone or going. Whatever it left in its process group (a dev server, a
+        # test watcher a tool started in the background) goes with it. Signalled BEFORE the worker is reaped: until
+        # then its pid cannot be given to another process, so the group id still names this group and no other.
+        _kill_group(proc)
         proc.wait()
         if self.proc is proc:
             self.pending.clear()
             self.status = "stopped" if self.status != "error" else "error"
+            if self.open_turn:
+                self._append({"t": "turn_end", "id": self.open_turn, "ok": False,
+                              "note": "gnoc stopped during this turn"})
+                self.open_turn = None
             self._append({"t": "worker_exit", "code": proc.returncode})
             self.sup.touch(self)
 
     def _on_worker_event(self, ev):
         kind = ev["t"]
+        self.last_used = time.time()      # a worker that is saying things is in use, however long the turn
         if kind == "ready":
-            self.status = "idle"
+            self.ready = True
+            # "ready" can come after the first message was sent to a worker still starting: that turn is open
+            if self.status == "starting":
+                self.status = "idle"
             self.model = str(ev.get("model") or "")
             self.meta["model"] = self.model
             self.sup.save_index()
+        elif kind == "status":
+            # the worker's own account of the conversation: model, context, plan. Kept so a window that opens
+            # later shows it without waiting for the next turn.
+            self.info = {k: ev[k] for k in STATUS_KEYS if k in ev}
+            model = str(ev.get("model") or "")
+            if model and model != self.model:
+                self.model = self.meta["model"] = model
+                self.sup.save_index()
         elif kind == "turn_start":
+            self.open_turn = ev.get("id")
             self.status = "working"
         elif kind == "approval":
             self.pending[str(ev.get("id"))] = ev
@@ -402,6 +539,7 @@ class Session:
             self.pending.pop(str(ev.get("id")), None)
             self.status = "waiting" if self.pending else "working"
         elif kind == "turn_end":
+            self.open_turn = None
             self.pending.clear()
             self.status = "idle"
         elif kind == "fatal":
@@ -418,23 +556,101 @@ class Session:
             raise SessionError("Type a message first.")
         if len(text) > 32_000:
             raise SessionError("That message is too long (32,000 characters at most).")
-        if text.lstrip().startswith("/"):
-            # A slash command acts on a line typed at gnoc chat's own keyboard (/file, /skills review,
-            # /permissions, /schedule): typed-only by design. Until gnoc chat can tell a line typed in this
-            # window from text a model produced, they stay in the terminal, as they do over the gateway.
-            raise SessionError("Slash commands run in the terminal for now: open gnoc chat and type it there.")
-        if self.status in ("working", "waiting"):
-            raise SessionError("gnoc is still working on the last message. Stop it or wait.")
-        self.ensure_worker()
-        tid = secrets.token_hex(6)
-        self._append({"t": "user", "id": tid, "text": text})
-        if not self.meta.get("title_set"):
-            self.meta["title"] = clean_title(text) or "New session"
-            self.meta["title_set"] = True
-        self._send({"t": "turn", "id": tid, "text": text})
-        self.status = "working"
+        command = slash.is_command(text)
+        shown = text
+        if command:
+            # A slash command: refused here, before a worker is even started, unless the window runs it (slash.py
+            # has the list and why). The worker checks again. What is logged and shown never holds an API key.
+            try:
+                slash.check(text, custom=None)
+            except slash.Refused as e:
+                raise SessionError(str(e)) from None
+            text = text.strip()
+            shown = slash.mask(text)
+        # One message at a time, decided and marked under the session's lock: two requests arriving together
+        # cannot both pass the check, and the reaper cannot stop the worker between the check and the send.
+        with self.lock:
+            if self.status in ("working", "waiting") or self.sending:
+                raise SessionError("gnoc is still working on the last message. Stop it or wait.")
+            if self.proc is None or self.proc.poll() is not None:
+                self._start()
+            self.last_used = time.time()
+            self.sending = True
+        try:
+            tid = secrets.token_hex(6)
+            self._append({"t": "user", "id": tid, "text": shown, **({"cmd": True} if command else {})})
+            if not command and not self.meta.get("title_set"):
+                self.meta["title"] = clean_title(text) or "New session"
+                self.meta["title_set"] = True
+            # "working" before the line goes out: the worker's answer can come back before _send returns, and a
+            # status written after it would leave the session saying working for good (0.1 wrote it after).
+            before, self.status = self.status, "working"
+            self.open_turn = tid        # open from here, not from the worker's turn_start: a worker that never
+            try:                        # starts must still leave a turn that is closed when it is stopped
+                self._send({"t": "command" if command else "turn", "id": tid, "text": text})
+            except SessionError:
+                self.status = before
+                self.open_turn = None
+                self._append({"t": "turn_end", "id": tid, "ok": False,
+                              "note": "gnoc was not running, so this was not sent"})
+                raise
+        finally:
+            self.sending = False
         self.sup.touch(self)
         return tid
+
+    def import_file(self, name, stream, length):
+        """Copy one file the person picked in the window into this session's folder, as (name used, bytes).
+        The name is theirs but only as a name: no folders in it, nothing Windows cannot hold, not a hidden file
+        (a .gitattributes or .envrc dropped into a project changes what tools do there). It never replaces a
+        file: a name that is taken gets " (2)". The bytes are read as they arrive and never held whole."""
+        if not isinstance(name, str):
+            raise SessionError("That file has no name.")
+        name = name.strip()
+        check_name(name)
+        if name.startswith("."):
+            raise SessionError("A hidden file (its name starts with a dot) is not imported. Rename it first.")
+        if not _utf8(name):
+            raise SessionError("That file's name is not valid UTF-8 text. Rename it first.")
+        if not isinstance(length, int) or length < 0 or length > IMPORT_MAX_BYTES:
+            raise SessionError(f"That file is larger than {IMPORT_MAX_BYTES >> 20} MB, the most one import takes.")
+        folder = os.path.realpath(self.meta["repo"])
+        if not os.path.isdir(folder):
+            raise SessionError("This session's folder is no longer there.")
+        stem, ext = os.path.splitext(name)
+        used, n, fd = name, 1, None
+        while fd is None:
+            try:
+                fd = os.open(os.path.join(folder, used), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+            except FileExistsError:
+                n += 1
+                if n > 200:
+                    raise SessionError("There are too many files of that name in the folder already.") from None
+                used = f"{stem} ({n}){ext}"
+            except OSError as e:
+                raise SessionError(f"Could not write {used}: {e.strerror or e}.") from None
+        path, got = os.path.join(folder, used), 0
+        try:
+            with os.fdopen(fd, "wb") as out:
+                while got < length:
+                    chunk = stream.read(min(1 << 16, length - got))
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    got += len(chunk)
+        except OSError as e:
+            got = -1
+            why = e.strerror or str(e)
+        if got != length:
+            try:
+                os.remove(path)         # half a file is not an import
+            except OSError:
+                pass
+            raise ImportCut("The upload stopped before the whole file arrived." if got >= 0
+                            else f"Could not write {used}: {why}.")
+        self._append({"t": "import", "name": used, "bytes": got})
+        self.sup.touch(self)
+        return used, got
 
     def approve(self, aid, yes):
         aid = str(aid)
@@ -456,39 +672,52 @@ class Session:
         self.sup.touch(self)
 
     def stop_worker(self, grace=5.0):
-        p = self.proc
-        if p is None or p.poll() is not None:
+        """Stop this session's worker and everything it started. The worker is let go of first, under the
+        session's lock, so a message that arrives while it is shutting down starts a fresh one instead of being
+        written to a pipe that is closing."""
+        self._end(self._detach(), grace)
+
+    def _detach(self):
+        """Let go of the worker (under the lock) and say what that ends. Returns it, to be stopped outside the
+        lock: stopping can take seconds, and a message must not wait on it."""
+        with self.lock:
+            p, self.proc = self.proc, None
+            if p is not None and self.open_turn:
+                self._append({"t": "turn_end", "id": self.open_turn, "ok": False,
+                              "note": "gnoc was stopped during this turn"})
+                self.open_turn = None
+            if p is not None:
+                self.pending.clear()
+                if self.status != "error":
+                    self.status = "idle"
+        return p
+
+    @staticmethod
+    def _end(p, grace=5.0):
+        if p is None:
             return
-        try:
-            self._send({"t": "shutdown"})
-        except SessionError:
-            pass
-        try:
-            p.wait(timeout=grace)
-        except subprocess.TimeoutExpired:
-            pass
-        for sig in (signal.SIGTERM, signal.SIGKILL):
-            if p.poll() is not None:
-                break
+        if p.poll() is None and p.stdin is not None:
             try:
-                os.killpg(p.pid, sig)
-            except (ProcessLookupError, PermissionError):
-                break
+                p.stdin.write(b'{"t": "shutdown"}\n')
+                p.stdin.flush()
+            except (BrokenPipeError, OSError, ValueError):
+                pass
             try:
                 p.wait(timeout=grace)
             except subprocess.TimeoutExpired:
-                continue
-        # the worker is gone; anything it left in its group goes too
+                pass
+        # the worker is gone or will not go by itself; it and anything it left in its group are ended
+        _kill_group(p, grace=min(grace, 3.0))
         try:
-            os.killpg(p.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
+            p.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
             pass
 
     def public(self):
         return {"id": self.id, "title": self.meta.get("title") or "New session", "repo": self.meta["repo"],
                 "created": self.meta.get("created"), "updated": self.meta.get("updated"),
                 "status": self.status, "mode": self.meta.get("mode", "ask"), "model": self.model,
-                "pending": list(self.pending.values())}
+                "pending": list(self.pending.values()), "info": dict(self.info)}
 
 
 class Supervisor:
@@ -514,12 +743,22 @@ class Supervisor:
                 continue
             self.sessions[meta["id"]] = Session(self, meta)
 
-    def save_index(self):
+    def save_index(self, also=None):
+        """Write the index. One writer at a time (it is read, changed and written back), and a write that fails
+        (a full disk) is not an error to whoever asked: this runs on a session's reader thread, where 0.1 let it
+        end the thread and leave the session saying working for good. The next save writes the whole index again."""
         with self.lock:
-            rows = [s.meta for s in self.sessions.values()]
-        old = paths.read_json(self._index_path(), {}) or {}
-        archived = [m for m in old.get("sessions", []) if isinstance(m, dict) and m.get("archived")]
-        paths.write_json_private(self._index_path(), {"v": 1, "sessions": rows + archived[-500:]})
+            rows = [dict(s.meta) for s in self.sessions.values()]
+            old = paths.read_json(self._index_path(), {}) or {}
+            archived = [m for m in (old.get("sessions", []) if isinstance(old, dict) else [])
+                        if isinstance(m, dict) and m.get("archived")]
+            if also is not None:
+                archived.append(also)
+            try:
+                paths.write_json_private(self._index_path(), {"v": 1, "sessions": rows + archived[-500:]})
+            except OSError:
+                return False
+        return True
 
     def touch(self, sess):
         sess.meta["updated"] = round(time.time(), 3)
@@ -551,10 +790,7 @@ class Supervisor:
         with self.lock:
             self.sessions.pop(sess.id, None)
         sess.meta["archived"] = True
-        old = paths.read_json(self._index_path(), {}) or {}
-        rows = [s.meta for s in self.sessions.values()]
-        archived = [m for m in old.get("sessions", []) if isinstance(m, dict) and m.get("archived")]
-        paths.write_json_private(self._index_path(), {"v": 1, "sessions": rows + archived[-499:] + [sess.meta]})
+        self.save_index(also=dict(sess.meta))
 
     def listing(self):
         with self.lock:
@@ -567,14 +803,14 @@ class Supervisor:
 
     def _reaper(self):
         while True:
-            time.sleep(60)
-            now = time.time()
+            time.sleep(15)
             with self.lock:
-                idle = [s for s in self.sessions.values()
-                        if s.proc is not None and s.proc.poll() is None and s.status == "idle"
-                        and now - s.last_used > WORKER_IDLE_S]
-            for s in idle:
-                s.stop_worker()
+                sessions = list(self.sessions.values())
+            for s in sessions:
+                try:
+                    s.reap(time.time())
+                except Exception:  # noqa: BLE001, S112 - the reaper outlives any one session's trouble
+                    continue
 
     def shutdown(self):
         with self.lock:

@@ -1,5 +1,91 @@
 # Changelog
 
+## 0.2.0, 2026-11-30
+
+The window can now do what gnoc chat's terminal does: commands, plan mode, the model and cloud switches, and a
+live view of the model, the context and the plan. A portable Windows package joins the installer.
+
+Commands, plan mode and status:
+
+- Slash commands. Type `/` in the message box for the list. The window runs gnoc chat's own commands through gnoc
+  chat's own dispatcher: `/model`, `/claude` and the other cloud providers (`/gpt`, `/gemini`, `/grok`, `/llama`,
+  `/mistral`, `/deepseek`, `/kimi`, `/qwen`, `/cloud add`), `/plan`, `/work`, `/deep`, `/goal`, `/tasks`, `/review`,
+  `/new`, `/sessions`, `/resume`, `/fork`, `/compact`, `/export`, `/usage`, `/changes`, `/undo`, `/effort`,
+  `/reasoning`, `/offline`, `/tools`, `/agents`, `/jobs`, `/bg`, `/mode`, `/init`, `/doctor`, the hunt views and your
+  own command files. `/help` lists them.
+- The commands that widen what gnoc may do without asking, or that only count when typed at gnoc chat's own
+  keyboard, are still refused: `/auto`, `/skipperms`, `/permissions`, `/approve`, `/file`, `/send`, `/schedule`,
+  `/skills`, `/plugins`, `/hooks`, `/sandbox`, `/defender`. The list is an allow list, checked by the server and
+  again by the session's worker, so a command gnoc code does not know is refused, not passed through.
+- An API key typed into a command (`/claude api <key>`) is shown and logged as `••••`. gnoc chat keeps the key
+  in `~/.config/gnoc`; the session's event log never holds it.
+- Plan first: a button beside the modes. gnoc proposes a plan for each message and waits; the new Plan tab shows
+  the plan, its progress and a standing goal, and Work the plan starts it. Plan mode is gnoc chat's own, so a
+  plan-mode turn is under the same approvals as any other.
+- The bar under the message box shows the model that answers (click it to see or change it) and how full its
+  context is. The Session tab adds token counts, effort and offline mode. The server keeps the last status, so a
+  window opened later shows it at once.
+- Import files: a + link under the message box opens the system's file picker. The files you pick are copied into
+  the session's folder (never over a file that is there: a taken name becomes `name (2).ext`), up to 32 MB each,
+  and named in your message as `@name`. The upload is checked like every other change (launch cookie, Host,
+  Origin) before a byte of the file is read, and is written straight to disk.
+- `@path` in a message attaches that file, as in the terminal (never a secrets file), and a live `/goal` picks
+  itself back up after your message.
+
+Packages:
+
+- `gnoc-code-<version>-windows-portable.zip`: extract and double-click "gnoc code.cmd". Nothing is installed on
+  Windows (no Start menu entry, no registry key, no files outside the folder); gnoc code runs from the folder's
+  own `app` folder through WSL. The one launcher script serves both the installed and the portable layout.
+- `release.py`: one command builds the packages, signs the manifest with the GreyNOC release key (Ed25519, and an
+  OpenSSH signature in the namespace `gnoc-code-release` for checking by hand) and publishes them to the download
+  page at chat.grey-noc.com/gnoc-code and to the GitHub release. The passphrase is asked for at a terminal only.
+- The launcher is now run in CI under PowerShell 7 with a stand-in wsl.exe: it really starts a server from a
+  portable folder with a space in its path, and refuses a folder whose path it could not quote safely.
+
+Fixes:
+
+- A command or a very short turn could finish before the request that sent it returned, which left the window
+  saying Working with Send disabled until the next reload.
+
+Found by a review of the 0.1.4 backend, each with a test in `tests/test_qaqc.py`:
+
+- Auto-accept edits could approve a write outside the session folder. It joined the path onto the folder itself,
+  while gnoc chat resolves `~`, `home/...` and `tmp/...` its own way and can reach `~/Downloads`: an edit to
+  `~/Downloads/other-project/main.py` looked inside the folder and went ahead unasked. The question is now put to
+  gnoc chat's own resolver and the answer held to the session folder. It is also decided from the tool call's
+  real path, not the text an approval shows: a path holding a line break, or long enough to be cut off in that
+  text, could show an inside-the-folder first line for a write somewhere else.
+- The Changes view could run a program named by the folder's own git configuration: a content filter
+  (`.gitattributes` plus `filter.<name>.clean`) in a folder that arrived with its own `.git`. Filters the
+  repository defines are switched off on the command line (a filter whose name cannot be written there stops git
+  from being run at all), submodules are not entered, nothing may fetch (a repository marked as a partial clone
+  could otherwise run its remote's upload-pack program), and the caller's `GIT_*` environment is not passed on.
+- Another user of the same computer could read the launch link from the browser's command line and use the
+  server. On Linux the server now asks the kernel who owns each connection and answers only this user's own; a
+  connection the kernel does not list as established (a client that sent its request and hung up) is refused.
+- Two launches at once started two servers over the same sessions. One server per data folder now (a lock).
+- The server's log held the launch link, and logs and the sessions folder could be readable by others under a
+  loose umask. The link is no longer logged; logs are owner-only and every folder gnoc code makes is 0700.
+- Stop pressed while the model was being started was forgotten, and the turn ran.
+- A session could stay "working" for good: when the worker answered before the send returned, when the session
+  index could not be written (a full disk ended the session's reader), or when gnoc chat never finished starting
+  (it is now stopped after 3 minutes and the session says why).
+- Two messages sent at the same moment were both accepted; the idle-worker reaper could stop a worker a message
+  had just reached; background processes outlived a worker that exited by itself.
+- More than 4,000,000 characters of output in one turn were silently dropped.
+- A home folder outside /home (Fedora Silverblue's /var/home), a removable drive under /run/media, and projects a
+  few levels into /opt or /srv were refused as system folders.
+- A folder whose name is not UTF-8 broke the folder picker; a session whose folder had been deleted, and a few
+  malformed requests, dropped the connection instead of answering.
+- Changes: a rename showed as two broken rows, a folder with no commit yet showed no branch and no diff, and a
+  very large diff was read whole into memory before it was cut.
+- Uninstall now honours `GNOC_CODE_HOME`, only stops a process that really is a gnoc code server and waits for it,
+  and takes its PATH line back out of your shell's start-up file. The menu entry works from a path with a space.
+- The Windows installer no longer takes WSL's "no distributions" sentence for a distribution name, and a second
+  launch beside another uses the first one's server instead of saying gnoc code did not start.
+- First-run setup refuses a signed gnoc chat release older than the oldest one gnoc code works with.
+
 ## 0.1.4, 2026-11-29
 
 New session can make the project folder.

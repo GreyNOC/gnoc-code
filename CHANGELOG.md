@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.3.0, 2026-11-30
+
+A Windows setup program: download one file, double-click, done.
+
+- `gnoc-code-<version>-windows-setup.exe`. It adds gnoc code to the Start menu and to Settings > Apps for your
+  Windows user, with no console window and nothing to extract. gnoc code still runs inside WSL (Windows' built-in
+  Linux, where gnoc chat runs), and setup does that part for you: it uses the WSL you have, and installs the Linux
+  packages gnoc code needs without asking for a Linux password. If WSL or a Linux distribution is missing it asks
+  once, lets Windows install it (the one step that needs administrator permission) and carries on by itself the
+  next time you sign in after the restart Windows may need. The setup program itself never asks for administrator
+  rights.
+- The zip installer and the portable zip are unchanged, for people who would rather read the scripts first or
+  install nothing.
+- CI now runs the setup program on a Windows runner with WSL: it installs, the launcher scripts parse on Windows
+  PowerShell 5.1, and Windows reaches the server inside WSL. Not yet run anywhere: the path through a PC with no
+  WSL at all (install, restart, resume).
+- The setup program is not code-signed, so Windows SmartScreen shows "Windows protected your PC" the first time:
+  More info, then Run anyway. Check the download against the signed manifest first.
+
 ## 0.2.0, 2026-11-30
 
 The window can now do what gnoc chat's terminal does: commands, plan mode, the model and cloud switches, and a

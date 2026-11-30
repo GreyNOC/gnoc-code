@@ -35,6 +35,7 @@ jobs:
     # distribution. This is the only place the Windows scripts run on Windows itself.
     needs: test
     runs-on: windows-2022
+    timeout-minutes: 20      # preparing WSL on the runner has hung for 45 minutes before our steps began
     steps:
       - uses: actions/download-artifact@v4
         with: {name: packages, path: dist}

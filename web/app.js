@@ -106,10 +106,39 @@
           : s.status === "error" ? ["Needs attention", "error"] : [ago(s.updated), ""];
         b.append(el("span", `s ${st[1]}`, st[0]));
         b.addEventListener("click", () => openSession(s.id));
-        g.append(b);
+        const row = el("div", "sessrow");
+        const x = el("button", "sessx", "×");
+        x.type = "button";
+        x.title = "Archive this session";
+        x.setAttribute("aria-label", `Archive ${s.title}`);
+        x.addEventListener("click", (e) => { void archiveSession(s, e); });
+        row.append(b, x);
+        g.append(row);
       }
       list.append(g);
     }
+  }
+
+  async function archiveSession(s, ev) {
+    if (ev) { ev.preventDefault(); ev.stopPropagation(); }
+    if (!window.confirm(`Archive "${s.title}"? The conversation stays on disk, but it leaves this list.`)) return;
+    $("sideError").hidden = true;
+    try {
+      await api("POST", `/api/sessions/${s.id}/archive`, {});
+    } catch (e) {
+      $("sideError").hidden = false;
+      $("sideError").textContent = e.message || "Could not archive that session.";
+      return;
+    }
+    const wasCurrent = S.current === s.id;
+    if (wasCurrent) {
+      if (S.es) { S.es.close(); S.es = null; }
+      S.current = null;
+      S.seq = 0;
+      S.turn = null;
+    }
+    await refreshState();
+    if (wasCurrent) show("empty");      // after the list refreshes, so the sidebar and the view agree
   }
 
   async function refreshState() {
@@ -144,8 +173,12 @@
     show("session");
     renderInfo(s);
     loadChanges();
-    S.es = new EventSource(`/api/sessions/${id}/events?after=0`);
-    S.es.onmessage = (m) => {
+    $("netBanner").hidden = true;
+    const es = new EventSource(`/api/sessions/${id}/events?after=0`);
+    S.es = es;
+    es.onopen = () => { if (S.es === es) $("netBanner").hidden = true; };
+    es.onerror = () => { if (S.es === es) $("netBanner").hidden = false; };
+    es.onmessage = (m) => {
       let ev;
       try { ev = JSON.parse(m.data); } catch { return; }
       if (typeof ev.seq !== "number" || ev.seq <= S.seq) return;
@@ -424,6 +457,55 @@
   const size = (n) => (n >= 1 << 20 ? `${(n / (1 << 20)).toFixed(1)} MB` : n >= 1024 ? `${Math.round(n / 1024)} kB` : `${n} bytes`);
   const count = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(n));
   const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+
+  async function showModels() {
+    const sid = S.current;
+    if (!sid) return;
+    const dlg = $("modelDialog");
+    const list = $("modelList");
+    list.replaceChildren(el("p", "fine", "Looking for models…"));
+    dlg.showModal();
+    let r;
+    try {
+      r = await api("GET", `/api/sessions/${sid}/models`);
+    } catch (e) {
+      if (S.current !== sid) return;
+      list.replaceChildren(el("p", "error", e.message || "Could not read the model list."));
+      return;
+    }
+    if (S.current !== sid) { dlg.close(); return; }
+    list.replaceChildren();
+    const rows = Array.isArray(r.rows) ? r.rows : [];
+    if (!rows.length) {
+      list.append(el("p", "fine", "No models were found. Set one up in gnoc chat with /model, or run gnoc setup."));
+      return;
+    }
+    let group = "";
+    for (const m of rows) {
+      const host = String(m.host || "local");
+      if (host !== group) {
+        group = host;
+        list.append(el("p", "mgroup", m.cloud ? `${host} (cloud)` : host));
+      }
+      const b = el("button", `mrow${m.current ? " current" : ""}`);
+      b.type = "button";
+      b.setAttribute("aria-current", String(Boolean(m.current)));
+      b.append(el("span", "mname", String(m.name || "")));
+      const meta = [m.cloud ? "cloud" : host];
+      if (num(m.size)) meta.push(size(m.size));
+      if (m.current) meta.push("current");
+      b.append(el("span", "mmeta", meta.join(" · ")));
+      b.addEventListener("click", () => {
+        dlg.close();
+        const spec = host === "local" ? String(m.name || "") : `${m.name}@${host}`;
+        void sendText(`/model ${spec}`);
+      });
+      list.append(b);
+    }
+    if (Array.isArray(r.missing) && r.missing.length) {
+      list.append(el("p", "fine", `Could not reach: ${r.missing.join(", ")}.`));
+    }
+  }
 
   // What the worker says about the conversation (a "status" event, or the copy the server kept): the model, how
   // full the context is, plan mode and the plan. Every part is optional: an older gnoc chat reports fewer.
@@ -913,7 +995,9 @@
       importFiles(files);
     });
     $("planBtn").addEventListener("click", () => sendText(S.info.plan_mode === true ? "/plan off" : "/plan on"));
-    $("modelLabel").addEventListener("click", () => sendText("/model"));
+    $("modelLabel").addEventListener("click", () => { void showModels(); });
+    $("modelCancel").addEventListener("click", () => $("modelDialog").close());
+    $("modelDialog").addEventListener("click", (e) => { if (e.target === $("modelDialog")) $("modelDialog").close(); });
     $("stopBtn").addEventListener("click", () => api("POST", `/api/sessions/${S.current}/interrupt`, {}).catch(() => {}));
     for (const b of document.querySelectorAll(".mode")) b.addEventListener("click", () => setMode(b.dataset.mode));
     for (const t of document.querySelectorAll(".tab")) {

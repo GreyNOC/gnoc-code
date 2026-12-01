@@ -44,6 +44,12 @@ a{color:var(--link)} a:hover{color:var(--ice)}
 .sess .t{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .sess .s{font-size:12px;color:var(--muted);flex:0 0 auto}
 .sess .s.working{color:var(--link)} .sess .s.waiting{color:var(--warn)} .sess .s.error{color:var(--alert-ink)}
+.sessrow{display:flex;align-items:center;gap:2px}
+.sessrow .sess{flex:1;min-width:0}
+.sessx{flex:0 0 auto;width:24px;height:24px;padding:0;border:0;border-radius:var(--r-ctl);background:none;color:var(--muted);font:500 16px/1 var(--sans);cursor:pointer;opacity:0}
+.sessrow:hover .sessx,.sessx:focus-visible{opacity:1}
+.sessx:hover{color:var(--alert-ink);background:var(--surface)}
+.banner{flex:0 0 auto;padding:6px 16px;background:#3a1218;border-bottom:1px solid var(--alert);color:var(--alert-ink);font:500 13px var(--sans);text-align:center}
 
 .main{flex:1;min-width:0;display:flex;flex-direction:column}
 .view{flex:1;min-height:0;display:flex;flex-direction:column}
@@ -136,6 +142,13 @@ dialog h2{margin:0 0 16px;font-size:18px;font-weight:600}
 dialog label{display:block;font-size:13px;color:var(--sub);margin-bottom:6px}
 dialog input{width:100%;background:var(--canvas);border:1px solid var(--rule-strong);border-radius:var(--r-ctl);color:var(--ink);font:400 14px var(--mono);padding:10px 12px}
 dialog .row{display:flex;gap:8px;margin-top:16px}
+.mlist{display:flex;flex-direction:column;gap:4px;max-height:380px;overflow:auto;margin:12px 0 0}
+.mgroup{margin:10px 0 2px;color:var(--muted);font:500 11px var(--sans);letter-spacing:.08em;text-transform:uppercase}
+.mrow{display:flex;align-items:baseline;justify-content:space-between;gap:12px;padding:9px 12px;border:1px solid var(--rule);border-radius:var(--r-ctl);background:var(--canvas);color:var(--ink);font:400 13px var(--mono);text-align:left;cursor:pointer}
+.mrow:hover,.mrow:focus-visible{border-color:var(--link)}
+.mrow.current{border-color:var(--signal);background:var(--raised)}
+.mrow .mname{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mrow .mmeta{flex:0 0 auto;color:var(--muted);font:400 11.5px var(--sans)}
 .error{color:var(--alert-ink);font-size:13px;margin:8px 0 0;min-height:1em}
 
 @media (max-width:1100px){.panel{display:none}}

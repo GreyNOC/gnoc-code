@@ -18,10 +18,12 @@
     <span class="note" id="engineNote"></span>
     <button class="btn ghost" id="openSettings" type="button">Settings</button>
   </header>
+  <div class="banner" id="netBanner" hidden role="status">Connection lost — retrying…</div>
   <div class="body">
     <nav class="side" aria-label="Sessions">
       <button class="btn primary" id="newSession" type="button">New session</button>
       <div id="sessionList" class="sessions"></div>
+      <p class="error" id="sideError" role="alert" hidden></p>
       <div class="grow"></div>
       <p class="fine">Version <span id="appVersion"></span></p>
     </nav>
@@ -130,6 +132,13 @@
     <p class="error" id="newError" role="alert"></p>
     <div class="row"><div class="grow"></div><button class="btn ghost" value="cancel" type="button" id="newCancel">Cancel</button><button class="btn primary" type="submit" id="newGo">Start</button></div>
   </form>
+</dialog>
+
+<dialog id="modelDialog" class="wide" aria-labelledby="modelTitle">
+  <h2 id="modelTitle">Choose a model</h2>
+  <p class="fine" id="modelNote">The model that answers. The choice is gnoc chat's own setting, so the terminal sees it too.</p>
+  <div class="mlist" id="modelList" role="list" aria-live="polite"></div>
+  <div class="row"><div class="grow"></div><button class="btn ghost" type="button" id="modelCancel">Close</button></div>
 </dialog>
 </body>
 </html>

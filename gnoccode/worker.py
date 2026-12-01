@@ -353,6 +353,52 @@ class Session:
         with contextlib.suppress(Exception):   # the status line is a courtesy: it never fails a turn
             self.pipe.emit("status", **self.status())
 
+    def model_catalog(self):
+        """The models the window can choose, read through gnoc chat's own catalogue.
+
+        `model_rows()` asks every configured model server for `/api/tags` (a few seconds when a host is
+        down), so the caller runs this off the turn thread. Cloud providers are listed too: gnoc chat's
+        /model already accepts one, and a GUI picker that hid them would be a second-class citizen.
+        Read-only: choosing a model is still the `/model` command, with gnoc chat's own validation."""
+        G = self.G
+        try:
+            current = _model_label(G)
+        except Exception:  # noqa: BLE001 - an unreadable role shows as "no current model"
+            current = ""
+        rows = []
+        try:
+            raw = G.model_rows()
+        except Exception:  # noqa: BLE001 - a missing catalogue is an empty picker, never a failed request
+            raw = []
+        for row in raw or []:
+            try:
+                host, name, size = row
+            except (TypeError, ValueError):
+                continue
+            rows.append({"host": str(host), "name": str(name), "size": int(size or 0), "cloud": False})
+        try:
+            for row in G._cloud_model_rows() or []:
+                if isinstance(row, (list, tuple)) and len(row) >= 2:
+                    rows.append({"host": str(row[0]), "name": str(row[1]), "size": 0, "cloud": True})
+        except Exception:  # noqa: BLE001 - an older gnoc chat has no cloud catalogue
+            pass
+        try:
+            missing = [str(x) for x in (G.MODEL_ROWS_MISSING or [])]
+        except Exception:  # noqa: BLE001
+            missing = []
+        current_name, sep, current_host = current.rpartition("@")
+        if not sep:                         # a label with no host is the bare model name
+            current_name, current_host = current, ""
+        short = getattr(G, "_short_model", lambda m: m)
+        for row in rows:
+            try:
+                shown = str(short(row["name"]))   # the label drops a tag: qwen3:8b reads qwen3
+            except Exception:  # noqa: BLE001
+                shown = row["name"]
+            row["current"] = bool(current_name) and shown == current_name and \
+                (not current_host or row["host"] == current_host)
+        return {"rows": rows, "current": current, "missing": missing}
+
     def _progress(self, tid):
         def progress(piece):
             # /work, /plan go and a live goal run turn after turn, and gnoc chat clears its Stop flag at the start
@@ -532,6 +578,15 @@ class Session:
                 self.stopped = False
                 self.turns.append((str(msg.get("id") or secrets.token_hex(4)), text, kind))
                 self.cv.notify()
+        elif kind == "models":
+            def catalog():
+                try:
+                    got = self.model_catalog()
+                except Exception as e:  # noqa: BLE001 - the picker says why, it never kills the worker
+                    self.pipe.emit("models", id=msg.get("id"), error=f"{type(e).__name__}: {e}")
+                    return
+                self.pipe.emit("models", id=msg.get("id"), **got)
+            threading.Thread(target=catalog, daemon=True, name="gnoc-code-models").start()
         elif kind == "answer":
             self.answer(msg.get("id"), msg.get("yes"))
         elif kind == "interrupt":

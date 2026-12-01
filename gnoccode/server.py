@@ -455,7 +455,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except SessionError as e:
                 return self._json(200, {"action": "error", "error": str(e)})
             return self._json(200, {"action": action, "path": folder})
-        m = re.fullmatch(r"/api/sessions/([0-9a-f]{16})/(events|changes)", url.path)
+        m = re.fullmatch(r"/api/sessions/([0-9a-f]{16})/(events|changes|models)", url.path)
         if not m:
             return self._fail(404, "not found")
         try:
@@ -464,6 +464,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._fail(404, str(e))
         if m.group(2) == "changes":
             return self._json(200, git_changes(sess.meta["repo"]))
+        if m.group(2) == "models":
+            try:
+                return self._json(200, sess.models())
+            except SessionError as e:
+                return self._fail(503, str(e))
         q = urllib.parse.parse_qs(url.query)
         first = (q.get("after") or ["0"])[0]
         after = int(first) if re.fullmatch(r"[0-9]{1,18}", first) else 0

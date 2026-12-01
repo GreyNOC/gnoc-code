@@ -268,6 +268,101 @@ class Window(unittest.TestCase):
             srv.cleanup()
         self.assertEqual(errors, [])
 
+    def test_the_model_picker_lists_and_chooses_a_model(self):
+        model = FakeModel()
+        srv = Server(engine=True, model=model)
+        errors = []
+        shots = os.environ.get("GNOC_CODE_SHOTS")
+        try:
+            repo = tempfile.mkdtemp(dir=srv.home)
+            subprocess.run(["git", "init", "-q", repo], check=True)
+            with sync_playwright() as p:
+                b = p.chromium.launch(executable_path=CHROME, args=["--no-sandbox"])
+                pg = b.new_page(viewport={"width": 1440, "height": 1000})
+                pg.on("console", lambda m: errors.append(m.text) if m.type in ("error", "warning") else None)
+                pg.on("pageerror", lambda e: errors.append(str(e)))
+                pg.goto(f"{srv.origin}/#t={srv.token}")
+                pg.wait_for_selector("#app:not([hidden])", timeout=10000)
+                pg.click("#newSession2")
+                pg.fill("#repoPath", repo)
+                pg.click("#newForm button[type=submit]")
+                pg.wait_for_selector(".sess[aria-current=true]")
+                # a first command starts the worker and gives the status line its model
+                pg.fill("#input", "/usage")
+                pg.keyboard.press("Enter")
+                pg.wait_for_selector(".output", timeout=60000)
+                pg.wait_for_selector("#modelLabel:not(:empty)")
+
+                pg.click("#modelLabel")
+                pg.wait_for_selector("#modelDialog[open]")
+                pg.wait_for_selector("#modelList .mrow")
+                self.assertGreaterEqual(pg.locator("#modelList .mrow").count(), 2)
+                self.assertEqual(pg.locator("#modelList .mrow.current").count(), 1)
+                if shots:
+                    pg.screenshot(path=os.path.join(shots, "model-picker.png"))
+                pg.click("#modelList .mrow:has-text('qwen3:8b')")
+                pg.wait_for_selector("#modelDialog:not([open])", state="attached")
+                pg.wait_for_selector(".you.cmd p:text-is('/model qwen3:8b')", timeout=30000)
+                # reopening the picker shows the choice moved: the model label itself shortens the tag
+                pg.click("#modelLabel")
+                pg.wait_for_selector("#modelDialog[open]")
+                pg.wait_for_selector("#modelList .mrow.current:has-text('qwen3:8b')", timeout=30000)
+                pg.click("#modelCancel")
+                if shots:
+                    pg.hover(".sessrow")
+                    pg.screenshot(path=os.path.join(shots, "session-actions.png"))
+                b.close()
+        finally:
+            srv.cleanup()
+            model.stop()
+        self.assertEqual(errors, [])
+
+    def test_a_session_can_be_archived_from_the_sidebar(self):
+        srv = Server()
+        errors = []
+        try:
+            repo = tempfile.mkdtemp(dir=srv.home)
+            with sync_playwright() as p:
+                b = p.chromium.launch(executable_path=CHROME, args=["--no-sandbox"])
+                pg = b.new_page(viewport={"width": 1440, "height": 1000})
+                pg.on("console", lambda m: errors.append(m.text) if m.type in ("error", "warning") else None)
+                pg.on("pageerror", lambda e: errors.append(str(e)))
+                pg.goto(f"{srv.origin}/#t={srv.token}")
+                pg.wait_for_selector("#app:not([hidden])", timeout=10000)
+                pg.click("#newSession2")
+                pg.fill("#repoPath", repo)
+                pg.click("#newForm button[type=submit]")
+                pg.wait_for_selector(".sess[aria-current=true]")
+                pg.on("dialog", lambda d: d.accept())
+                pg.hover(".sessrow")
+                pg.click(".sessx", force=True)
+                pg.wait_for_selector("#viewEmpty:not([hidden])", timeout=10000)
+                self.assertEqual(pg.locator(".sess").count(), 0)
+                b.close()
+        finally:
+            srv.cleanup()
+        self.assertEqual(errors, [])
+
+    def test_the_window_says_when_the_server_went_away(self):
+        srv = Server()
+        try:
+            repo = tempfile.mkdtemp(dir=srv.home)
+            with sync_playwright() as p:
+                b = p.chromium.launch(executable_path=CHROME, args=["--no-sandbox"])
+                pg = b.new_page(viewport={"width": 1440, "height": 1000})
+                pg.goto(f"{srv.origin}/#t={srv.token}")
+                pg.wait_for_selector("#app:not([hidden])", timeout=10000)
+                pg.click("#newSession2")
+                pg.fill("#repoPath", repo)
+                pg.click("#newForm button[type=submit]")
+                pg.wait_for_selector(".sess[aria-current=true]")
+                self.assertTrue(pg.locator("#netBanner").is_hidden())
+                srv.stop()
+                pg.wait_for_selector("#netBanner:not([hidden])", timeout=15000)
+                b.close()
+        finally:
+            srv.cleanup()
+
 
 if __name__ == "__main__":
     unittest.main()

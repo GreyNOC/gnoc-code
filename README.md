@@ -129,6 +129,8 @@ missing. **It asks before it installs anything.**
   Under the box the window says what Start will do before you press it. gnoc code never creates a folder inside a system folder (/etc, /usr and the like, /home itself, or a
   whole drive such as /mnt/c), never more than four new folders at a time, and never with a name Windows cannot
   hold (`< > : " / \ | ? *`, or a trailing dot). `GNOC_CODE_DOWNLOADS` sets a different folder for new projects.
+- **Sessions** stay in the sidebar. The **×** beside one archives it: the conversation and its folder stay on
+  disk, and a confirmation is asked first. Archived sessions no longer appear in the list.
 - **Type what you want done**. Enter sends, Shift+Enter starts a new line. Each tool call gnoc makes shows as
   a card. Click a card to see its output. The full terminal text of every turn is under **Terminal output**.
   An `@path` in your message attaches that file, as it does in gnoc chat (never a secrets file).
@@ -148,13 +150,17 @@ missing. **It asks before it installs anything.**
   - Your own command files (`~/.gnoc/commands/<name>.md`) run as `/<name>`.
 - **Plan first**: gnoc proposes a plan for each message and waits. The **Plan** tab shows the plan and its
   progress, and **Work the plan** starts it.
-- **The bar under the box** shows the model that answers (click it to see or change it) and how full its
-  context is. The **Session** tab has the token counts.
+- **The bar under the box** shows the model that answers and how full its context is. Click the model to open
+  the picker: every model gnoc chat can see on this computer and your connected computers, plus the cloud
+  providers, with the current one marked. The choice is gnoc chat's own setting. The **Session** tab has the
+  token counts.
 - **Approvals**: when gnoc wants to change something, it stops and shows exactly what. **Allow once** or
   **Deny**. Nothing runs until you choose, and no answer within 5 minutes counts as a no.
 - **Modes**: **Ask** (the default) asks before every change. **Auto-accept edits** lets file edits inside the
   session's folder go ahead, while shell commands, commits and everything else still ask.
 - **Stop** ends the current step, like Ctrl-C in gnoc chat.
+- **Connection**: if the local server goes away, a banner says it is retrying. The window reconnects on its
+  own when the server is back, and keeps the conversation it already has on screen.
 - **Changes**: the session folder's changes against the last commit, as a read-only diff.
 - **Settings**: your standing permission rules, read from gnoc chat's `~/.gnoc/permissions.json`.
 

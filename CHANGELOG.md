@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.4.0, 2026-11-30
+
+The daily-driver pass: the window now chooses models like a GUI, manages its session list, and says
+when it has lost the server. QA/QC ran the whole matrix against the real gnoc chat engine: 181
+tests, 4 Windows-only skips.
+
+- **A real model picker.** Click the model under the message box to see every model gnoc chat can
+  reach on this computer and your connected computers, plus the cloud providers, with the current
+  one marked. Choosing a row runs gnoc chat's own `/model`, so the name is validated and the choice
+  is the same one the terminal sees. The catalogue is read off the turn thread: a slow or missing
+  model server costs the picker a wait, never a frozen message.
+- **Archive a session.** The × beside a sidebar session archives it after a confirmation. The
+  conversation and its folder stay on disk; the session leaves the list.
+- **Connection state.** If the local server goes away, a banner says it is retrying instead of the
+  window silently looking idle. It clears when the stream is back.
+- The model list marks the current model by gnoc chat's short label (`qwen3:8b` reads `qwen3`), so a
+  tagged model is still the highlighted one.
+- `README.md` documents all three, and the model table now says the chat asks for 10 minutes, matching
+  `gnoc_core/llm.py`.
+
 ## 0.3.0, 2026-11-30
 
 A Windows setup program: download one file, double-click, done.

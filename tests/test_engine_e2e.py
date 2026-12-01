@@ -50,6 +50,16 @@ class EngineTurns(unittest.TestCase):
         self.assertEqual(ready["gnoc_version"], want)
         self.wait_for(sid, "turn_end", after=ready["seq"])
 
+    def test_the_model_picker_lists_the_models_gnoc_chat_can_see(self):
+        sid, _ = self.new_session()
+        status, cat = self.srv.api("GET", f"/api/sessions/{sid}/models")
+        self.assertEqual(status, 200, cat)
+        self.assertIn("fake:latest", [r["name"] for r in cat["rows"]])
+        self.assertTrue(any(r["current"] for r in cat["rows"]), cat)
+        # the picker request must not disturb the worker: the next turn still runs
+        self.send(sid, "hello")
+        self.wait_for(sid, "turn_end")
+
     def test_yes_runs_the_action(self):
         sid, repo = self.new_session()
         self.send(sid, "please write a file hello.txt")

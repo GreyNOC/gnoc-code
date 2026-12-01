@@ -334,6 +334,7 @@ class Session:
         self.last_used = time.time()
         self.status = "idle"
         self.pending = {}       # approval id -> event
+        self.model_requests = {}  # catalogue request id -> [Event, reply]; see models()
         self.model = meta.get("model", "")
         self.ready = False          # the running worker has said "ready"
         self.started = 0.0          # when it was started
@@ -502,6 +503,7 @@ class Session:
         proc.wait()
         if self.proc is proc:
             self.pending.clear()
+            self._fail_model_requests("gnoc stopped before it answered with its model list.")
             self.status = "stopped" if self.status != "error" else "error"
             if self.open_turn:
                 self._append({"t": "turn_end", "id": self.open_turn, "ok": False,
@@ -513,6 +515,15 @@ class Session:
     def _on_worker_event(self, ev):
         kind = ev["t"]
         self.last_used = time.time()      # a worker that is saying things is in use, however long the turn
+        if kind == "models":
+            # A picker answer is metadata, not a transcript line: give it to the waiting request only.
+            # models() removes the entry after it wakes, so the reply cannot be lost between the two.
+            with self.lock:
+                slot = self.model_requests.get(str(ev.get("id")))
+            if slot is not None:
+                slot[1] = ev
+                slot[0].set()
+            return
         if kind == "ready":
             self.ready = True
             # "ready" can come after the first message was sent to a worker still starting: that turn is open
@@ -598,6 +609,44 @@ class Session:
             self.sending = False
         self.sup.touch(self)
         return tid
+
+    def _fail_model_requests(self, why):
+        """Wake every picker request still waiting: its worker will not answer now.
+
+        The entries stay until models() takes its own out: clearing them here would make the waiter see
+        an unknown id and report a generic timeout instead of the real reason."""
+        with self.lock:
+            slots = list(self.model_requests.values())
+        for slot in slots:
+            slot[1] = {"error": why}
+            slot[0].set()
+
+    def models(self, timeout=25.0):
+        """gnoc chat's model catalogue for the window's picker, read by this session's own worker.
+
+        The worker builds it off its turn thread, so a model server that is slow or down costs the
+        picker a wait, never a frozen message. The request is read-only; choosing a row is still the
+        `/model` command, which validates the name and stores the choice exactly as the terminal does.
+        """
+        self.ensure_worker()
+        mid = secrets.token_hex(6)
+        ev = threading.Event()
+        with self.lock:
+            self.model_requests[mid] = [ev, None]
+        try:
+            self._send({"t": "models", "id": mid})
+            ev.wait(timeout)
+        except SessionError:
+            with self.lock:
+                self.model_requests.pop(mid, None)
+            raise
+        with self.lock:
+            slot = self.model_requests.pop(mid, None)
+        if slot is None or slot[1] is None:
+            raise SessionError("gnoc chat did not answer with its model list. Try again.")
+        if slot[1].get("error"):
+            raise SessionError(str(slot[1]["error"]))
+        return {k: slot[1].get(k) for k in ("rows", "current", "missing")}
 
     def import_file(self, name, stream, length):
         """Copy one file the person picked in the window into this session's folder, as (name used, bytes).
@@ -688,6 +737,7 @@ class Session:
                 self.open_turn = None
             if p is not None:
                 self.pending.clear()
+                self._fail_model_requests("gnoc was stopped before it answered with its model list.")
                 if self.status != "error":
                     self.status = "idle"
         return p

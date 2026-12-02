@@ -2,8 +2,9 @@
 
 A worker is started the first time a session is used and stopped when it has been idle for WORKER_IDLE_S, when
 the session is archived, or when gnoc code exits. Everything it started goes with it: it runs in its own
-process group and the whole group is signalled, which is what ends a dev server or a test watcher a tool left
-running in the background.
+process group and the whole group is signalled, and it is the subreaper of what its tools start, so a dev server
+or a test watcher a tool's shell left running in a session of its own is ended too (worker.end_descendants, and
+_end_tree here as the backstop).
 """
 import json
 import os
@@ -14,7 +15,7 @@ import subprocess
 import threading
 import time
 
-from . import paths, slash
+from . import gitsafe, paths, slash
 
 WORKER_IDLE_S = 30 * 60
 WORKER_START_S = 180          # a worker that has not said "ready" by then is stopped: it never will
@@ -23,6 +24,11 @@ LOG_MAX_BYTES = 64 << 20      # one session's event log; past this the oldest ha
 TITLE_MAX = 80
 IMPORT_MAX_BYTES = 32 << 20   # one imported file
 ID_RE = re.compile(r"^[0-9a-f]{16}$")
+SEARCH_MAX = 200              # characters in a search
+SEARCH_KINDS = ("user", "answer", "output")
+# Questions the supervisor asks a worker off its turn thread; the answer goes to the waiting request, never into the
+# transcript. models: the picker's catalogue. gnoc_changes: the files gnoc chat itself wrote in this conversation.
+WORKER_REQUESTS = ("models", "gnoc_changes")
 STATUS_KEYS = ("model", "ctx", "plan_mode", "effort", "offline", "chat_mode", "conversation", "messages", "usage",
                "plan", "goal")
 SYSTEM_ROOTS = ("/", "/etc", "/usr", "/var", "/opt", "/proc", "/sys", "/dev", "/root", "/boot", "/bin",
@@ -278,8 +284,25 @@ def browse(text):
             "git": os.path.lexists(os.path.join(real, ".git"))}
 
 
+def _snippet(body, m, ev, before=60, after=100):
+    """Up to `before` characters ahead of a match and `after` past it, on one line, with where the match is."""
+    a, b = max(0, m.start() - before), min(len(body), m.end() + after)
+    lead = "…" if a else ""
+    text = lead + body[a:b].replace("\n", " ").replace("\r", " ") + ("…" if b < len(body) else "")
+    return {"seq": ev.get("seq"), "t": ev.get("t"), "text": text, "at": m.start() - a + len(lead),
+            "len": m.end() - m.start()}
+
+
+# Characters that change how the rest of a line is drawn (bidi overrides and isolates) or are not drawn at all
+# (zero-width ones), and control characters. A session's name is shown in the sidebar, in search results and in the
+# Archive question; with these in it, what is drawn need not be what it says. Half of a character pair ("\ud800",
+# which JSON can carry) cannot be written to disk as text.
+INVISIBLE = re.compile("[\x00-\x1f\x7f-\x9f­؜᠎​-‏‪-‮⁠-⁤⁦-⁩"
+                       "﻿\ud800-\udfff]")
+
+
 def clean_title(text):
-    t = re.sub(r"\s+", " ", str(text or "")).strip()
+    t = re.sub(r"\s+", " ", INVISIBLE.sub(" ", str(text or ""))).strip()
     return (t[: TITLE_MAX - 1] + "…") if len(t) > TITLE_MAX else t
 
 
@@ -301,6 +324,46 @@ def _kill_group(proc, grace=3.0):
                 if proc.poll() is not None and not _group_alive(proc.pid):
                     return
                 time.sleep(0.05)
+
+
+def _tree(root):
+    """(pid, start time) of every live process below `root` by parent pid. The start time tells a process from a
+    later one that was given the same pid."""
+    rows = {}
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return []
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat", encoding="ascii", errors="replace") as fh:
+                rest = fh.read().rsplit(")", 1)[1].split()
+            if rest[0] != "Z":
+                rows[int(name)] = (int(rest[1]), rest[19])
+        except (OSError, IndexError, ValueError):
+            continue
+    out, todo = [], [root]
+    while todo:
+        parent = todo.pop()
+        for pid, (ppid, started) in rows.items():
+            if ppid == parent:
+                out.append((pid, started))
+                todo.append(pid)
+    return out
+
+
+def _end_tree(snapshot):
+    """KILL what is left of a snapshot taken by _tree(), skipping any pid that now names a different process."""
+    for pid, started in snapshot:
+        try:
+            with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as fh:
+                if fh.read().rsplit(")", 1)[1].split()[19] != started:
+                    continue
+            os.kill(pid, signal.SIGKILL)
+        except (OSError, IndexError):
+            continue
 
 
 def _group_alive(pgid):
@@ -334,7 +397,8 @@ class Session:
         self.last_used = time.time()
         self.status = "idle"
         self.pending = {}       # approval id -> event
-        self.model_requests = {}  # catalogue request id -> [Event, reply]; see models()
+        self.model_requests = {}  # worker request id -> [Event, reply]; see _ask()
+        self.review_lock = threading.Lock()   # one Keep, Undo or Commit at a time, and no message during one
         self.model = meta.get("model", "")
         self.ready = False          # the running worker has said "ready"
         self.started = 0.0          # when it was started
@@ -379,7 +443,7 @@ class Session:
         if open_turn:
             self._append({"t": "turn_end", "id": open_turn, "ok": False, "note": "gnoc code stopped during this turn"})
 
-    def _append(self, ev):
+    def _append(self, ev, persist=True):
         # One lock for the number, the list and the file: an event is on disk in the order of its number (the
         # reader thread and a request thread both append), and trimming cannot lose a line written beside it.
         with self.cv:
@@ -388,6 +452,9 @@ class Session:
             self.events.append(ev)
             if len(self.events) > EVENTS_KEEP:
                 del self.events[: len(self.events) - EVENTS_KEEP]
+            if not persist:
+                self.cv.notify_all()
+                return ev
             try:
                 paths.ensure(self.dir)
                 with open(self.log_path, "a", encoding="utf-8", errors="replace") as fh:
@@ -406,6 +473,13 @@ class Session:
         with open(tmp, "w", encoding="utf-8", errors="replace") as fh:
             fh.writelines(lines[len(lines) // 2:])
         os.replace(tmp, self.log_path)
+
+    def _drop_drafts(self, tid):
+        """A turn's streamed draft is only a preview of its answer: once the answer (or the end of the turn) is here,
+        its pieces leave memory, so a window opened later replays the answer and not hundreds of fragments. They were
+        never written to disk."""
+        with self.cv:
+            self.events = [e for e in self.events if not (e.get("t") == "stream" and e.get("id") == tid)]
 
     def wait_events(self, after, timeout):
         with self.cv:
@@ -515,9 +589,9 @@ class Session:
     def _on_worker_event(self, ev):
         kind = ev["t"]
         self.last_used = time.time()      # a worker that is saying things is in use, however long the turn
-        if kind == "models":
-            # A picker answer is metadata, not a transcript line: give it to the waiting request only.
-            # models() removes the entry after it wakes, so the reply cannot be lost between the two.
+        if kind in WORKER_REQUESTS:
+            # An answer to a request (the model picker, the review panel) is metadata, not a transcript line: give
+            # it to the waiting request only. _ask() removes the entry after it wakes, so the reply cannot be lost.
             with self.lock:
                 slot = self.model_requests.get(str(ev.get("id")))
             if slot is not None:
@@ -558,6 +632,13 @@ class Session:
         elif kind == "progress":
             self._append(ev)
             return
+        elif kind == "stream":
+            # the answer as the model writes it: shown live, kept in memory until the answer replaces it, never on
+            # disk, and not worth rewriting the session index for
+            self._append(ev, persist=False)
+            return
+        if kind in ("answer", "turn_end"):
+            self._drop_drafts(ev.get("id"))
         self._append(ev)
         self.sup.touch(self)
 
@@ -583,6 +664,8 @@ class Session:
         with self.lock:
             if self.status in ("working", "waiting") or self.sending:
                 raise SessionError("gnoc is still working on the last message. Stop it or wait.")
+            if self.review_lock.locked():
+                raise SessionError("A change is being kept, undone or committed. Send again in a moment.")
             if self.proc is None or self.proc.poll() is not None:
                 self._start()
             self.last_used = time.time()
@@ -621,20 +704,14 @@ class Session:
             slot[1] = {"error": why}
             slot[0].set()
 
-    def models(self, timeout=25.0):
-        """gnoc chat's model catalogue for the window's picker, read by this session's own worker.
-
-        The worker builds it off its turn thread, so a model server that is slow or down costs the
-        picker a wait, never a frozen message. The request is read-only; choosing a row is still the
-        `/model` command, which validates the name and stores the choice exactly as the terminal does.
-        """
-        self.ensure_worker()
+    def _ask(self, kind, timeout, silent):
+        """Ask the worker one read-only question and wait for its answer. `silent` is what a non-answer is called."""
         mid = secrets.token_hex(6)
         ev = threading.Event()
         with self.lock:
             self.model_requests[mid] = [ev, None]
         try:
-            self._send({"t": "models", "id": mid})
+            self._send({"t": kind, "id": mid})
             ev.wait(timeout)
         except SessionError:
             with self.lock:
@@ -643,10 +720,96 @@ class Session:
         with self.lock:
             slot = self.model_requests.pop(mid, None)
         if slot is None or slot[1] is None:
-            raise SessionError("gnoc chat did not answer with its model list. Try again.")
+            raise SessionError(silent)
         if slot[1].get("error"):
             raise SessionError(str(slot[1]["error"]))
-        return {k: slot[1].get(k) for k in ("rows", "current", "missing")}
+        return slot[1]
+
+    def models(self, timeout=25.0):
+        """gnoc chat's model catalogue for the window's picker, read by this session's own worker.
+
+        The worker builds it off its turn thread, so a model server that is slow or down costs the
+        picker a wait, never a frozen message. The request is read-only; choosing a row is still the
+        `/model` command, which validates the name and stores the choice exactly as the terminal does.
+        """
+        self.ensure_worker()
+        got = self._ask("models", timeout, "gnoc chat did not answer with its model list. Try again.")
+        return {k: got.get(k) for k in ("rows", "current", "missing")}
+
+    def gnoc_changes(self, timeout=4.0):
+        """The files gnoc chat wrote in this conversation (its own /changes record), or None when that cannot be
+        told now. Asked only of a worker that is already running: looking at the review panel never starts one."""
+        p = self.proc
+        if p is None or p.poll() is not None or not self.ready:
+            return None
+        try:
+            got = self._ask("gnoc_changes", timeout, "no answer")
+        except SessionError:
+            return None
+        rows = got.get("rows")
+        return rows if isinstance(rows, list) else None
+
+    # ------------------------------------------------------------------ the review panel
+    def _review_guard(self):
+        # decided under the lock message() holds for its own check, so a message and a click cannot both pass
+        with self.lock:
+            if self.status in ("working", "waiting") or self.sending:
+                raise SessionError("gnoc is working in this folder. Wait for it, or press Stop, then try again.")
+            if not self.review_lock.acquire(blocking=False):
+                raise SessionError("Another change is being kept, undone or committed. Try again in a moment.")
+
+    def review(self):
+        out = gitsafe.review(self.meta["repo"])
+        gnoc = self.gnoc_changes()
+        if gnoc is not None:
+            out["gnoc"] = [{"path": str(r.get("path") or "")[:4096], "state": str(r.get("state") or "")[:12],
+                            "adds": int(r.get("adds") or 0), "dels": int(r.get("dels") or 0)}
+                           for r in gnoc[:500] if isinstance(r, dict)]
+        out["busy"] = self.status in ("working", "waiting")
+        return out
+
+    def review_act(self, action, path, hunk=None):
+        """Keep, Undo or Unkeep a hunk or a file: the person's own click, so not one of gnoc's actions and not an
+        approval. Refused while gnoc is working, so a click never races a write the agent is making."""
+        self._review_guard()
+        try:
+            gitsafe.act(self.meta["repo"], action, path, hunk)
+        except gitsafe.ReviewError as e:
+            raise SessionError(str(e)) from None
+        finally:
+            self.review_lock.release()
+        self._append({"t": "review", "action": action, "path": str(path)[:4096], "hunk": bool(hunk)})
+        self.sup.touch(self)
+
+    def review_commit(self, message, everything=False):
+        self._review_guard()
+        try:
+            got = gitsafe.commit(self.meta["repo"], message, everything is True)
+        except gitsafe.ReviewError as e:
+            raise SessionError(str(e)) from None
+        finally:
+            self.review_lock.release()
+        self._append({"t": "commit", "commit": got["commit"], "subject": got["subject"]})
+        self.sup.touch(self)
+        return got
+
+    # ------------------------------------------------------------------ the sidebar
+    def rename(self, title):
+        if not isinstance(title, str) or len(title) > 1000:
+            raise SessionError("Give the session a name of at most 80 characters.")
+        t = clean_title(title)
+        if not t:
+            raise SessionError("Give the session a name.")
+        self.meta["title"] = t
+        self.meta["title_set"] = True    # a named session keeps its name: the first message no longer sets it
+        self.sup.save_index()
+
+    def set_pinned(self, pinned):
+        if pinned is True:
+            self.meta["pinned"] = True
+        else:
+            self.meta.pop("pinned", None)
+        self.sup.save_index()
 
     def import_file(self, name, stream, length):
         """Copy one file the person picked in the window into this session's folder, as (name used, bytes).
@@ -746,6 +909,10 @@ class Session:
     def _end(p, grace=5.0):
         if p is None:
             return
+        # What the worker's tools started, as it stands now. A tool's shell runs in a session of its own, so a
+        # server it left running is not in the worker's group; the worker ends such processes itself as it exits
+        # (worker.end_descendants), and these are ended here too in case it could not.
+        left = _tree(p.pid)
         if p.poll() is None and p.stdin is not None:
             try:
                 p.stdin.write(b'{"t": "shutdown"}\n')
@@ -758,6 +925,7 @@ class Session:
                 pass
         # the worker is gone or will not go by itself; it and anything it left in its group are ended
         _kill_group(p, grace=min(grace, 3.0))
+        _end_tree(left)
         try:
             p.wait(timeout=grace)
         except subprocess.TimeoutExpired:
@@ -767,6 +935,7 @@ class Session:
         return {"id": self.id, "title": self.meta.get("title") or "New session", "repo": self.meta["repo"],
                 "created": self.meta.get("created"), "updated": self.meta.get("updated"),
                 "status": self.status, "mode": self.meta.get("mode", "ask"), "model": self.model,
+                "pinned": self.meta.get("pinned") is True,
                 "pending": list(self.pending.values()), "info": dict(self.info)}
 
 
@@ -845,7 +1014,40 @@ class Supervisor:
     def listing(self):
         with self.lock:
             rows = [s.public() for s in self.sessions.values()]
-        return sorted(rows, key=lambda r: r.get("updated") or 0, reverse=True)
+        # pinned first, each part newest first
+        return sorted(rows, key=lambda r: (bool(r.get("pinned")), r.get("updated") or 0), reverse=True)
+
+    def search(self, text, limit=40, per_session=3):
+        """Sessions whose name, folder or conversation holds `text` (any case), newest first, each with up to
+        `per_session` snippets around a match. Read from the events in memory, which are the whole log as it was
+        loaded plus what came since; drafts and tool output are not searched, the answers and messages are."""
+        if not isinstance(text, str) or not text.strip() or len(text) > SEARCH_MAX:
+            raise SessionError(f"Search for 1 to {SEARCH_MAX} characters.")
+        pat = re.compile(re.escape(text.strip()), re.IGNORECASE)
+        out = []
+        for row in self.listing():
+            sess = self.sessions.get(row["id"])
+            if sess is None:
+                continue
+            with sess.cv:
+                events = list(sess.events)
+            hits = []
+            for ev in reversed(events):
+                body = ev.get("text")
+                if ev.get("t") not in SEARCH_KINDS or not isinstance(body, str):
+                    continue
+                m = pat.search(body)
+                if m:
+                    hits.append(_snippet(body, m, ev))
+                    if len(hits) >= per_session:
+                        break
+            named = bool(pat.search(row["title"] or "") or pat.search(row["repo"] or ""))
+            if hits or named:
+                out.append({"id": row["id"], "title": row["title"], "repo": row["repo"], "updated": row["updated"],
+                            "pinned": row["pinned"], "hits": hits})
+                if len(out) >= limit:
+                    break
+        return out
 
     def busy(self):
         with self.lock:

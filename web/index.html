@@ -18,10 +18,12 @@
     <span class="note" id="engineNote"></span>
     <button class="btn ghost" id="openSettings" type="button">Settings</button>
   </header>
-  <div class="banner" id="netBanner" hidden role="status">Connection lost — retrying…</div>
+  <div class="banner" id="netBanner" hidden role="status">Connection lost. Retrying…</div>
   <div class="body">
     <nav class="side" aria-label="Sessions">
       <button class="btn primary" id="newSession" type="button">New session</button>
+      <input id="sessionSearch" class="search" type="search" placeholder="Search sessions" aria-label="Search sessions" autocomplete="off" spellcheck="false" maxlength="200">
+      <div id="searchResults" class="results" role="list" aria-live="polite" hidden></div>
       <div id="sessionList" class="sessions"></div>
       <p class="error" id="sideError" role="alert" hidden></p>
       <div class="grow"></div>
@@ -54,7 +56,9 @@
             <input type="file" id="importInput" multiple hidden>
             <button type="button" class="mode solo" id="planBtn" aria-pressed="false" title="Plan mode: gnoc proposes a plan for each message and waits for your go-ahead before it changes anything">Plan first</button>
             <div class="grow"></div>
-            <span class="note mono" id="ctxLabel" title="How full the model's context is"></span>
+            <button type="button" class="usage mono" id="usageBox" title="Tokens used in this session and how full the model's context is. Click for the details">
+              <span id="tokLabel"></span><span class="cmeter" aria-hidden="true"><i id="ctxFill" class="w0"></i></span><span id="ctxLabel"></span>
+            </button>
             <button type="button" class="modelbtn mono" id="modelLabel" title="The model that answers. Click to see or change it"></button>
             <button type="button" class="btn danger" id="stopBtn" hidden>Stop</button>
             <button type="submit" class="btn primary" id="sendBtn">Send</button>
@@ -64,8 +68,23 @@
       </section>
 
       <section class="view" id="viewChanges" hidden>
-        <div class="pagehead"><h1>Changes</h1><span class="note" id="changesWhere"></span><div class="grow"></div><button class="btn ghost" type="button" id="changesBack">Back to the session</button></div>
-        <div id="changesBody" class="changes"></div>
+        <div class="pagehead"><h1>Review changes</h1><span class="note" id="changesWhere"></span><div class="grow"></div><button class="btn ghost" type="button" id="reviewRefresh">Refresh</button><button class="btn ghost" type="button" id="changesBack">Back to the session</button></div>
+        <p class="error rerr" id="reviewError" role="alert"></p>
+        <div class="review">
+          <nav class="rfiles" id="reviewFiles" aria-label="Changed files"></nav>
+          <div id="changesBody" class="changes"></div>
+        </div>
+        <form class="commitbox" id="commitForm" hidden>
+          <label for="commitMsg">Commit message</label>
+          <textarea id="commitMsg" rows="2" maxlength="10000" spellcheck="true" placeholder="What this commit does"></textarea>
+          <div class="row">
+            <label class="check"><input type="checkbox" id="commitAll"> Keep everything first</label>
+            <span class="fine" id="commitNote"></span>
+            <div class="grow"></div>
+            <button type="submit" class="btn primary" id="commitBtn">Commit</button>
+          </div>
+          <p class="fine">Commits what you kept, to this folder's repository only. gnoc code never pushes.</p>
+        </form>
       </section>
 
       <section class="view" id="viewSettings" hidden>
@@ -74,6 +93,9 @@
           <p class="lead">Standing rules for what gnoc may do without asking. gnoc code reads them from <span class="mono" id="permFile"></span>, the same file gnoc chat uses. They live in your home, never in a repo, so a repo cannot grant itself anything. Change them with <span class="mono">/permissions</span> in gnoc chat.</p>
           <h2>Your rules</h2>
           <div id="permTable"></div>
+          <h2>Notifications</h2>
+          <p class="lead">Say so on your desktop when gnoc is waiting for your yes or no, or has finished a long answer, while this window is in the background.</p>
+          <div class="row notifyrow"><button class="btn" type="button" id="notifyBtn">Turn on notifications</button><span class="fine" id="notifyNote"></span></div>
           <h2>Always asks</h2>
           <p class="lead">No rule or mode switches these off.</p>
           <ul class="asks">

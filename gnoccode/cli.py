@@ -124,7 +124,16 @@ def serve(port=0, open_window=True, print_url=False, idle_exit=0):
     sup = Supervisor(_engine)
     token = secrets.token_urlsafe(32)
     app = srv_mod.App(sup, port, token, idle_exit=idle_exit, settings_reader=srv_mod.read_settings)
-    srv = srv_mod.make_server(app, port=port)
+    try:
+        srv = srv_mod.make_server(app, port=port)
+    except OSError as e:
+        # a port another program holds (serve --port N), or no loopback at all: a sentence, not a traceback
+        print(f"gnoc code could not listen on 127.0.0.1:{port or 'any port'}: {e.strerror or e}. "
+              + ("Pick another --port, or leave it out to let the system choose." if port else ""),
+              file=sys.stderr, flush=True)
+        sup.shutdown()
+        os.close(lock)
+        return 5
     # Find the Downloads folder now, off to the side: on WSL that asks Windows, which takes a second or two, and the
     # New session dialog wants it ready.
     threading.Thread(target=paths.downloads_dir, name="gnoc-code-downloads", daemon=True).start()

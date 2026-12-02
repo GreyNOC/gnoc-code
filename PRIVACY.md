@@ -12,5 +12,7 @@ gnoc code has no telemetry, analytics, crash reporting or accounts. It sends not
 - **Cloud model commands, only when you type them**: `/claude api <key>` and the like check the key against
   that provider's API once, as they do in gnoc chat.
 
-Session logs stay on your computer in `~/.local/share/gnoc-code/sessions/`, readable only by you. Text is
-passed through gnoc chat's secret redaction before it is written there.
+Session logs stay on your computer in `~/.local/share/gnoc-code/sessions/`, readable only by you. What gnoc
+sends back (answers, tool output, approval questions) passes through gnoc chat's secret redaction before it is
+written there. Your own messages are kept as you typed them, except an API key typed into a command such as
+`/claude api <key>`, which is kept as `••••`: do not paste a secret into an ordinary message.

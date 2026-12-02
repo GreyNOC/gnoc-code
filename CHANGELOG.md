@@ -1,5 +1,70 @@
 # Changelog
 
+## 0.5.0, 2026-12-01
+
+The coding-window pass: review gnoc's changes hunk by hunk and commit them, watch the answer as it is written, find
+any session, and see what a session costs in tokens.
+
+- **Review changes.** The Changes tab opens a review of every changed file in the session's folder, hunk by hunk.
+  Keep stages a hunk for the next commit, Undo puts it back as it was, Unkeep takes a kept hunk back out; whole
+  files can be kept, undone or unkept too, and a new file git does not track is deleted by Undo after a
+  confirmation. Commit commits what you kept with your message (or everything, with one tick) and never pushes.
+  Files gnoc wrote in this conversation are marked from gnoc chat's own record, and Undo gnoc's last write runs its
+  `/undo`, which works without git as well.
+- The review runs git with everything a repository's own config could make it run switched off: hooks, content
+  filters, diff drivers, the signing program, background maintenance and fetching. Paths must be ones git reports as
+  changed, are opened one folder at a time without following a link, and are passed after `--` as literal paths; the
+  commit message goes in on stdin. Keep, Undo and Commit work only where the session's folder is the repository's
+  top folder (not a folder inside a bigger repository, not one whose `core.worktree` points elsewhere), and wait
+  while gnoc is working in the folder. New routes: `GET /api/sessions/<id>/review`, `POST .../review`,
+  `POST .../commit`, all behind the same launch cookie, Host, Origin and header checks as every other request.
+- **The answer streams.** With gnoc chat 2026.12.01.1 or later the answer appears as the model writes it, in a draft
+  that the finished answer replaces. Pieces are batched (about twelve a second), pass through gnoc chat's secret
+  redaction over the whole text so far, and hold back the last word until it is complete, so a key split across two
+  pieces never shows. Drafts stay in memory and never reach the session's log on disk. An older gnoc chat shows the
+  answer at the end, as before.
+- **Search, rename and pin.** A search box above the session list looks through every open session's name, folder,
+  messages and answers, shows where each matched, and opens the session at that message. The ⋯ beside a session
+  renames it or pins it to the top.
+- **Usage meter.** The bar under the message box shows the tokens the session has used and a meter of how full the
+  context is, from gnoc chat's own `/usage`, refreshed between the model calls of a long turn. The Session tab adds
+  the context window's size, cached tokens and a row per model. No cost is shown: gnoc chat reports tokens, not money.
+- **Notifications.** Turned on in Settings, a desktop notification says when gnoc is waiting for your yes or no (in
+  any open session) or has finished an answer that took 20 seconds or more, while the window is in the background.
+- The read-only git plumbing moved from `server.py` to `gnoccode/gitsafe.py`; `server.py` still names it.
+- Fixed from 0.4.0: `ruff check` failed (S110 in the model picker), so `ci/check.sh` did not pass; the connection
+  banner had an em dash. The README said the window reconnects when the server is back: a restarted server needs
+  the launcher again, and the README now says so. It also called the launch link one-time (it lasts as long as the
+  server) and named the Windows setup program without its version.
+
+Fixed in the production-readiness pass before release (`ci/PRODUCTION-READINESS.md` has each finding, how it was
+reproduced and the test that pins it):
+
+- A `.git` that is a file or a link, or a `.git/commondir`, naming another repository made Keep and Commit write into
+  that other repository. Keep, Undo and Commit now need the folder's own `.git` directory; such a folder is shown
+  read only.
+- An approval reached the window cut at 1500 characters with nothing to say so, which dropped gnoc chat's own
+  "TRUNCATED" line: a command padded past that length hid its tail (`; rm -f ...`). The window now takes 20,000
+  characters and 400 diff rows, and says when a question was cut.
+- Bidi controls and zero-width characters in an approval, a file name, a branch or a diff are drawn as codes
+  (`[U+202E]`); a session name drops them.
+- An approval moved the keyboard's focus to Allow once, so a Space or Enter typed for the next message answered it
+  yes. It no longer takes the focus.
+- `/api` reads (the model picker, which starts a worker, the event stream, the review) now refuse another site and
+  another local port, as writes already did.
+- What a tool's shell left running with `&` (it runs in a session of its own) outlived an archived session and the
+  server, even a killed one. The worker is now the subreaper of its tools and ends them as it exits.
+- `serve --port N` on a port in use ended in a traceback; a merge conflict could never be kept once resolved; a commit
+  message holding half of a character pair answered with a Python error name; HEAD, TRACE and unknown methods got
+  an HTML page without the security headers; a new file swapped for a named pipe could hang the review.
+- The window said "Retrying" forever once its server was restarted (a new port and link it cannot learn); after 12
+  seconds the banner now says to open gnoc code from its launcher. Closing the model picker drops its request.
+- `ci/check.sh` built into `dist/`, which `build.py` deletes first: run on a maintainer's machine it destroyed the
+  signed release. It now builds into a scratch folder unless `GNOC_CODE_DIST` names one (CI names `dist/`).
+- The session index is synced to disk before it replaces the old one. SECURITY.md said Auto-accept edits read the
+  first line of the request (it reads the call's real path), and PRIVACY.md said your own messages are redacted
+  before they are logged (they are kept as typed; only a key typed into a command is masked). Both corrected.
+
 ## 0.4.0, 2026-11-30
 
 The daily-driver pass: the window now chooses models like a GUI, manages its session list, and says

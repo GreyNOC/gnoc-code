@@ -42,7 +42,12 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
 from gnoccode import ed25519  # noqa: E402
 
-DIST = os.path.join(ROOT, "dist")
+# GNOC_CODE_DIST moves the folder (build.py reads the same variable). A TEST run must move it: with a test key
+# and the real dist/, the suite re-signed the shipped release with a throwaway key and left it unverifiable.
+DIST = os.environ.get("GNOC_CODE_DIST") or os.path.join(ROOT, "dist")
+_REPO_DIST = os.path.realpath(os.path.join(ROOT, "dist"))
+if os.environ.get("GNOC_CODE_TESTING") == "1" and os.path.realpath(DIST) == _REPO_DIST:
+    sys.exit("refusing to run a test release into the repository's dist/: set GNOC_CODE_DIST to a scratch folder")
 RELEASE_KEY = "8a983eb6c416a99d923943f04ca20195c95c3c2d99cd895c00e838dfdf2ce0b9"
 SIGNING_KEY = os.path.expanduser(os.environ.get("GNOC_SIGNING_KEY", "~/.config/gnoc-release/signing.key"))
 SITE_DIR = os.path.expanduser(os.environ.get(

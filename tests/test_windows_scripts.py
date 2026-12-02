@@ -3,7 +3,6 @@ written down as a test: the first release's installer closed without a word on a
 import base64
 import os
 import re
-import subprocess
 import unittest
 import zipfile
 
@@ -11,6 +10,16 @@ from helpers import ROOT
 
 WIN = os.path.join(ROOT, "windows")
 VERSION = open(os.path.join(ROOT, "VERSION")).read().strip()
+
+
+def built(name):
+    """A package from the SCRATCH build the package tests share (never the repository's dist/, which holds the
+    signed release), built once on first use."""
+    import test_packages
+    path = os.path.join(test_packages.DIST, name)
+    if not os.path.isfile(path):
+        test_packages.build()
+    return path
 PS1 = [f for f in os.listdir(WIN) if f.endswith(".ps1")]
 
 
@@ -179,8 +188,7 @@ class WindowsScripts(unittest.TestCase):
         self.assertEqual(cmd[-1].strip(), "pause")
 
     def test_built_cmd_guards_against_running_inside_the_zip(self):
-        subprocess.run(["python3", os.path.join(ROOT, "build.py")], check=True, stdout=subprocess.DEVNULL, cwd=ROOT)
-        with zipfile.ZipFile(os.path.join(ROOT, "dist", f"gnoc-code-{VERSION}-windows.zip")) as zf:
+        with zipfile.ZipFile(built(f"gnoc-code-{VERSION}-windows.zip")) as zf:
             cmd = zf.read(f"gnoc-code-{VERSION}-windows/Install gnoc code.cmd").decode("ascii")
         self.assertIn('if exist "%~dp0install-windows.ps1" goto install', cmd)
         self.assertNotIn("@VERSION@", cmd)

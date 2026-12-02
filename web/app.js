@@ -12,15 +12,22 @@
     if (text !== undefined && text !== null) n.textContent = String(text);
     return n;
   };
+  // Characters that reorder the rest of a line (bidi overrides and isolates) or draw nothing at all (zero-width
+  // ones). In a command waiting for approval, a file name, a branch or a diff, what is drawn must be what is there:
+  // "rm -f a \u202e..." can be drawn with its words in another order. Each is shown as a code instead: [U+202E].
+  const HIDDEN = /[\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/g;
+  const visible = (t) => String(t === undefined || t === null ? "" : t).replace(HIDDEN,
+    (c) => `[U+${c.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")}]`);
   const S = { sessions: [], current: null, es: null, seq: 0, view: "empty", tab: "changes", state: null,
               turn: null, asks: new Map(), status: "idle", turnStarted: 0, timer: null, mode: "ask", home: "",
               plan: null, browse: null, recentCount: 0, commands: [], info: {}, menu: [], menuAt: 0,
-              ended: new Set() };
+              ended: new Set(), draft: null, liveSince: 0, review: null, menuFor: null, renaming: null,
+              search: "", jumpTo: 0, seen: new Map() };
 
   // ------------------------------------------------------------------ the API
-  async function api(method, path, body) {
+  async function api(method, path, body, signal) {
     const res = await fetch(path, {
-      method, credentials: "same-origin", cache: "no-store",
+      method, credentials: "same-origin", cache: "no-store", signal,
       headers: { "X-Gnoc-Code": "1", "Content-Type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
@@ -83,40 +90,175 @@
     return m ? `${m[1].toUpperCase()}:${(m[2] || "/").replace(/\//g, "\\")}` : tilde(p);
   };
 
+  // Pinned sessions first, in a group of their own; the rest grouped by folder, newest first (the server's order).
   function renderSessions() {
+    // a name being typed is never redrawn away by a status update; it is drawn again when it is saved or dropped
+    if (S.renaming && document.querySelector(".sessrename")) return;
     const list = $("sessionList");
     list.replaceChildren();
     const groups = new Map();
     for (const s of S.sessions) {
-      if (!groups.has(s.repo)) groups.set(s.repo, []);
-      groups.get(s.repo).push(s);
+      const key = s.pinned ? "\u0000pinned" : s.repo;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(s);
     }
-    for (const [repo, rows] of groups) {
+    for (const [key, rows] of groups) {
       const g = el("div", "group");
-      const label = el("span", null, base(repo));
-      label.title = tilde(repo);
+      const label = el("span", null, key === "\u0000pinned" ? "Pinned" : base(key));
+      if (key !== "\u0000pinned") label.title = tilde(key);
       g.append(label);
-      for (const s of rows) {
-        const b = el("button", "sess");
-        b.type = "button";
-        b.setAttribute("aria-current", String(S.current === s.id));
-        b.append(el("span", "t", s.title));
-        const st = s.status === "working" || s.status === "starting" ? ["Working", "working"]
-          : s.status === "waiting" ? ["Waiting for you", "waiting"]
-          : s.status === "error" ? ["Needs attention", "error"] : [ago(s.updated), ""];
-        b.append(el("span", `s ${st[1]}`, st[0]));
-        b.addEventListener("click", () => openSession(s.id));
-        const row = el("div", "sessrow");
-        const x = el("button", "sessx", "×");
-        x.type = "button";
-        x.title = "Archive this session";
-        x.setAttribute("aria-label", `Archive ${s.title}`);
-        x.addEventListener("click", (e) => { void archiveSession(s, e); });
-        row.append(b, x);
-        g.append(row);
-      }
+      for (const s of rows) g.append(...sessionRow(s));
       list.append(g);
     }
+  }
+
+  function sessionRow(s) {
+    const row = el("div", "sessrow");
+    if (S.renaming === s.id) {
+      const input = el("input", "sessrename");
+      input.type = "text";
+      input.value = s.title;
+      input.maxLength = 80;
+      input.setAttribute("aria-label", "New name for this session");
+      const done = (save) => {
+        if (S.renaming !== s.id) return;
+        S.renaming = null;
+        if (save && input.value.trim() && input.value.trim() !== s.title) void renameSession(s, input.value);
+        else renderSessions();
+      };
+      input.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") { e.preventDefault(); done(true); }
+        if (e.key === "Escape") { e.preventDefault(); done(false); }
+      });
+      input.addEventListener("blur", () => done(true));
+      row.append(input);
+      setTimeout(() => { input.focus(); input.select(); }, 0);
+      return [row];
+    }
+    const b = el("button", "sess");
+    b.type = "button";
+    b.setAttribute("aria-current", String(S.current === s.id));
+    const t = el("span", "t");
+    if (s.pinned) t.append(el("span", "pin", "PIN"));
+    t.append(document.createTextNode(visible(s.title)));
+    b.append(t);
+    const st = s.status === "working" || s.status === "starting" ? ["Working", "working"]
+      : s.status === "waiting" ? ["Waiting for you", "waiting"]
+      : s.status === "error" ? ["Needs attention", "error"] : [ago(s.updated), ""];
+    b.append(el("span", `s ${st[1]}`, st[0]));
+    b.addEventListener("click", () => openSession(s.id));
+    const m = el("button", "sessm", "⋯");
+    m.type = "button";
+    m.title = "Rename or pin";
+    m.setAttribute("aria-label", `More for ${s.title}`);
+    m.setAttribute("aria-expanded", String(S.menuFor === s.id));
+    m.addEventListener("click", (e) => {
+      e.stopPropagation();
+      S.menuFor = S.menuFor === s.id ? null : s.id;
+      renderSessions();
+    });
+    const x = el("button", "sessx", "×");
+    x.type = "button";
+    x.title = "Archive this session";
+    x.setAttribute("aria-label", `Archive ${s.title}`);
+    x.addEventListener("click", (e) => { void archiveSession(s, e); });
+    row.append(b, m, x);
+    if (S.menuFor !== s.id) return [row];
+    const acts = el("div", "sessacts");
+    const rn = el("button", "btn sm", "Rename");
+    rn.type = "button";
+    rn.addEventListener("click", () => { S.menuFor = null; S.renaming = s.id; renderSessions(); });
+    const pn = el("button", "btn sm", s.pinned ? "Unpin" : "Pin to top");
+    pn.type = "button";
+    pn.addEventListener("click", () => { S.menuFor = null; void pinSession(s, !s.pinned); });
+    acts.append(rn, pn);
+    return [row, acts];
+  }
+
+  async function renameSession(s, title) {
+    $("sideError").hidden = true;
+    try {
+      const r = await api("POST", `/api/sessions/${s.id}/rename`, { title });
+      s.title = r.title;
+    } catch (e) {
+      $("sideError").hidden = false;
+      $("sideError").textContent = e.message || "Could not rename that session.";
+    }
+    await refreshState();
+  }
+
+  async function pinSession(s, pinned) {
+    $("sideError").hidden = true;
+    try {
+      await api("POST", `/api/sessions/${s.id}/pin`, { pinned });
+    } catch (e) {
+      $("sideError").hidden = false;
+      $("sideError").textContent = e.message || "Could not pin that session.";
+    }
+    await refreshState();
+  }
+
+  // ------------------------------------------------------------------ search across sessions
+  // Asked of the server (it holds every session's conversation) as the person types. A result opens the session
+  // and scrolls to the message that matched. Snippets are model and user text: set as text, the match in a <mark>.
+  let searchSeq = 0;
+  let searchTimer = 0;
+  function onSearchInput() {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(runSearch, 200);
+  }
+  async function runSearch() {
+    const q = $("sessionSearch").value.trim();
+    S.search = q;
+    const box = $("searchResults");
+    if (!q) {
+      box.hidden = true;
+      box.replaceChildren();
+      $("sessionList").hidden = false;
+      return;
+    }
+    const seq = ++searchSeq;
+    let r;
+    try { r = await api("GET", `/api/search?q=${encodeURIComponent(q)}`); } catch { return; }
+    if (seq !== searchSeq) return;
+    box.replaceChildren();
+    $("sessionList").hidden = true;
+    box.hidden = false;
+    if (r.error) { box.append(el("p", "fine", r.error)); return; }
+    const rows = Array.isArray(r.results) ? r.results : [];
+    if (!rows.length) { box.append(el("p", "fine", "No session mentions that.")); return; }
+    for (const row of rows) {
+      const b = el("button", "hit");
+      b.type = "button";
+      b.setAttribute("role", "listitem");
+      b.append(el("span", "t", visible(row.title)), el("span", "fine", base(row.repo)));
+      for (const h of (row.hits || []).slice(0, 3)) b.append(snippet(h));
+      b.addEventListener("click", () => {
+        const hit = (row.hits || [])[0];
+        S.jumpTo = hit && typeof hit.seq === "number" ? hit.seq : 0;
+        if (S.current === row.id) jump(); else openSession(row.id);
+      });
+      box.append(b);
+    }
+  }
+  function snippet(h) {
+    const text = String(h.text || "");
+    const at = Math.max(0, Math.min(text.length, Number(h.at) || 0));
+    const len = Math.max(0, Number(h.len) || 0);
+    const p = el("span", "snip");
+    p.append(document.createTextNode(text.slice(0, at)), el("mark", null, text.slice(at, at + len)),
+      document.createTextNode(text.slice(at + len)));
+    return p;
+  }
+  // scroll to the message a search result named, once it is on screen
+  function jump() {
+    if (!S.jumpTo) return;
+    const node = $("transcript").querySelector(`[data-seq="${S.jumpTo}"]`);
+    if (!node) return;
+    S.jumpTo = 0;
+    node.scrollIntoView({ block: "center" });
+    node.classList.add("found");
+    setTimeout(() => node.classList.remove("found"), 2000);
   }
 
   async function archiveSession(s, ev) {
@@ -141,11 +283,37 @@
     if (wasCurrent) show("empty");      // after the list refreshes, so the sidebar and the view agree
   }
 
+  // A server that stops answering. A short gap (a busy machine, a server that is coming back) shows "Retrying". One
+  // that stays gone was stopped or restarted, and a restarted server has a new port and a new launch link that this
+  // window cannot learn by itself (that is the point of the link), so after GONE_AFTER_MS the banner says how to get
+  // back instead of retrying for good. 0.5.0 said "Retrying" forever, and nothing at all with no session open.
+  const GONE_AFTER_MS = 12000;
+  const RETRYING = "Connection lost. Retrying…";
+  const GONE = "gnoc code's server is not answering. If it was stopped or restarted, this window cannot reach the new one: open gnoc code again from its launcher.";
+  let downSince = 0;
+  function serverDown() {
+    if (!downSince) downSince = Date.now();
+    const b = $("netBanner");
+    b.textContent = Date.now() - downSince >= GONE_AFTER_MS ? GONE : RETRYING;
+    b.hidden = false;
+  }
+  function serverUp() {
+    if (!downSince) return;
+    downSince = 0;
+    $("netBanner").textContent = RETRYING;
+    if (!S.es || S.es.readyState === EventSource.OPEN) $("netBanner").hidden = true;
+  }
+
   async function refreshState() {
     try {
       S.state = await api("GET", "/api/state");
-    } catch { return; }
+    } catch (e) {
+      if (e instanceof TypeError) serverDown();      // fetch's own failure: nothing answered at all
+      return;
+    }
+    serverUp();
     S.sessions = S.state.sessions || [];
+    watchOthers(S.sessions);
     S.home = S.state.home || "";
     S.commands = Array.isArray(S.state.commands) ? S.state.commands : [];
     $("appVersion").textContent = S.state.version;
@@ -163,6 +331,10 @@
     S.turn = null;
     S.asks.clear();
     S.ended.clear();
+    S.draft = null;
+    S.review = null;
+    // events written before this moment are history being replayed: they never raise a notification
+    S.liveSince = Date.now() / 1000 - 2;
     S.status = s.status === "starting" ? "working" : s.status;
     $("transcript").replaceChildren();
     setMode(s.mode || "ask", false);
@@ -176,14 +348,15 @@
     $("netBanner").hidden = true;
     const es = new EventSource(`/api/sessions/${id}/events?after=0`);
     S.es = es;
-    es.onopen = () => { if (S.es === es) $("netBanner").hidden = true; };
-    es.onerror = () => { if (S.es === es) $("netBanner").hidden = false; };
+    es.onopen = () => { if (S.es === es) { downSince = 0; $("netBanner").textContent = RETRYING; $("netBanner").hidden = true; } };
+    es.onerror = () => { if (S.es === es) serverDown(); };
     es.onmessage = (m) => {
       let ev;
       try { ev = JSON.parse(m.data); } catch { return; }
       if (typeof ev.seq !== "number" || ev.seq <= S.seq) return;
       S.seq = ev.seq;
       onEvent(ev);
+      if (S.jumpTo) jump();
     };
     updateStatus();
     $("input").focus();
@@ -264,6 +437,7 @@
     switch (ev.t) {
       case "user": {
         const box = el("div", ev.cmd ? "you cmd" : "you");
+        box.dataset.seq = String(ev.seq);
         box.append(promptLine(), el("p", null, ev.text));
         append(box);
         break;
@@ -276,15 +450,22 @@
       case "progress":
         feedProgress(S.turn || newTurn(), String(ev.text || ""));
         break;
-      case "approval": approvalCard(ev); S.status = "waiting"; break;
+      case "stream": streamTo(ev); break;
+      case "approval":
+        approvalCard(ev);
+        S.status = "waiting";
+        if (live(ev)) notify("gnoc is waiting for you", `It wants to run ${ev.tool}. Nothing runs until you choose.`, S.current, "ask");
+        break;
       case "approval_done": approvalDone(ev); S.status = "working"; break;
       case "approval_auto": {
         const first = String(ev.detail || "").split("\n")[0];
-        append(lineNode(`Auto-accepted ${ev.tool}: ${first}`));
+        append(lineNode(`Auto-accepted ${visible(ev.tool)}: ${visible(first)}`));
         break;
       }
       case "answer": {
+        endDraft(false);
         const a = el("div", "answer");
+        a.dataset.seq = String(ev.seq);
         renderMarkdown(a, String(ev.text || ""));
         append(a);
         break;
@@ -292,17 +473,24 @@
       case "output": {
         // What a slash command printed, as text. It is the same text as the turn's terminal output, so that
         // fold is hidden unless the command also ran tools.
-        append(el("pre", "output", String(ev.text || "")));
+        endDraft(false);
+        const out = el("pre", "output", String(ev.text || ""));
+        out.dataset.seq = String(ev.seq);
+        append(out);
         if (S.turn) S.turn.quiet = true;
         break;
       }
       case "status": applyInfo(ev); break;
       case "import":
-        append(lineNode(`Imported ${ev.name} (${size(ev.bytes)}) into this session's folder.`));
+        append(lineNode(`Imported ${visible(ev.name)} (${size(ev.bytes)}) into this session's folder.`));
         loadChanges();
         break;
       case "turn_end":
+        endDraft(true);
         S.ended.add(ev.id);
+        if (live(ev) && S.turnStarted && (ev.ts || 0) - S.turnStarted >= LONG_TURN_S) {
+          notify("gnoc has finished", ev.ok === false ? "The turn ended without an answer." : "The answer is ready.", S.current, "done");
+        }
         if (S.turn) {
           if (S.turn.card) closeCard(S.turn.card);
           if (!S.turn.pre.textContent || (S.turn.quiet && !S.turn.cards.childElementCount)) S.turn.raw.hidden = true;
@@ -312,8 +500,15 @@
         S.status = "idle";
         for (const [, a] of S.asks) if (!a.done) settleAsk(a, "No longer open.");
         loadChanges();
+        if (S.view === "changes") loadReview();
         refreshState();
         break;
+      case "review": {
+        const what = { keep: "kept", undo: "undid", unkeep: "unkept" }[ev.action] || ev.action;
+        append(lineNode(`You ${what} ${ev.hunk ? "a change in" : ""} ${visible(ev.path)}.`.replace(/\s+/g, " ")));
+        break;
+      }
+      case "commit": append(lineNode(`Committed ${ev.commit}: ${visible(ev.subject)}`)); break;
       case "error": append(lineNode(ev.text, true)); break;
       case "fatal":
         append(lineNode(`${ev.text}. Run gnoc-code doctor in a terminal to see what is missing.`, true));
@@ -332,6 +527,51 @@
     updateStatus();
   }
 
+  // ------------------------------------------------------------------ the answer as it is written
+  // "stream" events carry the answer while the model writes it (gnoc chat 2026.12.01.1 and later; an older gnoc chat
+  // sends none and the answer appears whole at the end). The draft is drawn through the same safe markdown as an
+  // answer, at most once a frame, and the real answer replaces it. A new step number is a new model call: the words
+  // before it were a tool step's lead-in, so the draft starts again.
+  function streamTo(ev) {
+    const text = String(ev.text || "");
+    if (!S.draft || S.draft.id !== ev.id) {
+      endDraft(false);
+      const node = el("div", "answer draft");
+      node.setAttribute("aria-busy", "true");
+      S.draft = { id: ev.id, step: ev.step, text: "", node, frame: 0 };
+      append(node);
+    }
+    const d = S.draft;
+    if (ev.step !== d.step) { d.step = ev.step; d.text = ""; }
+    d.text = ev.reset ? text : d.text + text;
+    if (!d.frame) d.frame = requestAnimationFrame(drawDraft);
+  }
+  function drawDraft() {
+    const d = S.draft;
+    if (!d) return;
+    d.frame = 0;
+    const t = scroller();
+    const pinned = t.scrollHeight - t.scrollTop - t.clientHeight < 120;
+    d.node.replaceChildren();
+    renderMarkdown(d.node, d.text);
+    if (pinned) t.scrollTop = t.scrollHeight;
+  }
+  // keep=true at the end of a turn that sent no answer (stopped, failed): what was written stays, marked partial
+  function endDraft(keep) {
+    const d = S.draft;
+    if (!d) return;
+    if (d.frame) cancelAnimationFrame(d.frame);
+    S.draft = null;
+    if (keep && d.text.trim()) {
+      d.node.replaceChildren();
+      renderMarkdown(d.node, d.text);
+      d.node.classList.replace("draft", "partial");
+      d.node.removeAttribute("aria-busy");
+    } else {
+      d.node.remove();
+    }
+  }
+
   function lineNode(text, err) {
     const n = el("div", `line${err ? " err" : ""}`);
     n.append(el("span", `dot ${err ? "bad" : ""}`), el("span", null, text));
@@ -342,8 +582,8 @@
     const box = el("section", "ask");
     box.setAttribute("aria-label", "Approval needed");
     const h = el("h3");
-    h.append(el("span", "dot bad"), el("span", null, `gnoc wants to run ${ev.tool}`));
-    const pre = el("pre", null, ev.detail || "");
+    h.append(el("span", "dot bad"), el("span", null, `gnoc wants to run ${visible(ev.tool)}`));
+    const pre = el("pre", null, visible(ev.detail || ""));
     const row = el("div", "row");
     const yes = el("button", "btn light", "Allow once");
     const no = el("button", "btn", "Deny");
@@ -359,7 +599,9 @@
     box.append(h, pre, row);
     append(box);
     S.asks.set(ev.id, { box, row, h, done: false });
-    yes.focus({ preventScroll: true });
+    // The keyboard's focus is left where it was. 0.5.0 moved it to Allow once, so a person typing their next
+    // message when the question arrived answered it yes with the next Space or Enter: only a click on the
+    // button (or a deliberate Tab to it) may answer.
   }
 
   function settleAsk(a, text) {
@@ -464,12 +706,17 @@
     const dlg = $("modelDialog");
     const list = $("modelList");
     list.replaceChildren(el("p", "fine", "Looking for models…"));
+    // The list can take up to 25 s when a model server is down. Closing the picker drops the request, so opening
+    // it again and again never piles up requests that each hold one of the few connections a browser gives a host
+    // (the approval buttons and the event stream need theirs).
+    const stop = new AbortController();
+    dlg.addEventListener("close", () => stop.abort(), { once: true });
     dlg.showModal();
     let r;
     try {
-      r = await api("GET", `/api/sessions/${sid}/models`);
+      r = await api("GET", `/api/sessions/${sid}/models`, undefined, stop.signal);
     } catch (e) {
-      if (S.current !== sid) return;
+      if (S.current !== sid || stop.signal.aborted) return;
       list.replaceChildren(el("p", "error", e.message || "Could not read the model list."));
       return;
     }
@@ -514,11 +761,35 @@
     const s = S.sessions.find((x) => x.id === S.current);
     if (s && S.info.model) s.model = String(S.info.model);
     $("modelLabel").textContent = S.info.model ? String(S.info.model) : "";
-    const ctx = num(S.info.ctx);
-    $("ctxLabel").textContent = ctx === null ? "" : `context ${ctx}%`;
+    renderUsage();
     $("planBtn").setAttribute("aria-pressed", String(S.info.plan_mode === true));
     renderPlan();
     if (s) renderInfo(s);
+  }
+
+  // The meter under the message box: tokens this session (gnoc chat's /usage), and how full the model's context
+  // window is. A cost is shown only when gnoc chat reports one; it reports tokens, not money.
+  function renderUsage() {
+    const ctx = num(S.info.ctx);
+    const u = S.info.usage && typeof S.info.usage === "object" ? S.info.usage : null;
+    const win = num(S.info.window);
+    $("ctxLabel").textContent = ctx === null ? "" : `context ${ctx}%`;
+    const fill = $("ctxFill");
+    fill.className = `w${Math.max(0, Math.min(100, Math.round((ctx || 0) / 5) * 5))}`;
+    fill.parentElement.classList.toggle("high", (ctx || 0) >= 80);
+    const parts = [];
+    if (u && num(u.in) !== null) parts.push(`${count(u.in + (num(u.out) || 0))} tokens`);
+    if (u && num(u.cost) !== null) parts.push(`$${u.cost.toFixed(u.cost < 1 ? 4 : 2)}`);
+    $("tokLabel").textContent = parts.join(" · ");
+    $("usageBox").classList.toggle("none", ctx === null && !parts.length);
+    $("usageBox").hidden = ctx === null && !parts.length;
+    const tip = ["Tokens used in this session and how full the model's context is."];
+    if (u && num(u.in) !== null) tip.push(`${count(u.in)} in, ${count(num(u.out) || 0)} out, ${num(u.calls) || 0} model calls.`);
+    if (ctx !== null) tip.push(`Context: ${ctx}% full${win ? ` of a ${count(win)}-token window` : ""}.`);
+    if (u && Array.isArray(u.models)) {
+      for (const m of u.models) tip.push(`${m.model}: ${m.calls} calls, ${count(m.in)} in, ${count(m.out)} out`);
+    }
+    $("usageBox").title = tip.join("\n");
   }
 
   function renderPlan() {
@@ -563,9 +834,16 @@
       m.append(el("i", `w${Math.round(ctx / 5) * 5}`));
       box.append(m);
     }
+    const win = num(S.info.window);
+    if (win) kv("Context window", `${count(win)} tokens`);
     const u = S.info.usage;
     if (u && num(u.calls)) {
       kv("Tokens this run", `${count(num(u.in) || 0)} in, ${count(num(u.out) || 0)} out, ${u.calls} model call${u.calls === 1 ? "" : "s"}`);
+      if (num(u.cached)) kv("Served from the prompt cache", `${count(u.cached)} tokens`);
+      if (num(u.cost) !== null) kv("Cost reported by gnoc chat", `$${u.cost.toFixed(4)}`);
+      for (const m of Array.isArray(u.models) ? u.models : []) {
+        kv(String(m.model || ""), `${count(num(m.in) || 0)} in, ${count(num(m.out) || 0)} out, ${num(m.calls) || 0} calls`);
+      }
     }
     if (S.info.effort) kv("Effort", String(S.info.effort));
     if (S.info.offline === true) kv("Offline", "On: nothing leaves this computer");
@@ -587,45 +865,226 @@
     const where = $("where");
     where.querySelector(".branch")?.remove();
     if (!c.git) { box.append(el("p", "fine", "This folder is not a git repository, so there is nothing to compare.")); return; }
-    if (c.branch) where.append(el("span", "branch", c.branch));
+    if (c.branch) where.append(el("span", "branch", visible(c.branch)));
     if (c.note) { box.append(el("p", "fine", `${c.note}.`)); return; }
     if (!c.files.length) { box.append(el("p", "fine", "No changes against the last commit.")); return; }
     box.append(el("p", "fine", `${c.files.length} file${c.files.length === 1 ? "" : "s"} changed`));
     const list = el("div", "flist");
     for (const f of c.files.slice(0, 200)) {
       const r = el("div");
-      r.append(el("span", "st", f.state.trim() || "M"), el("span", null, f.from ? `${f.from} -> ${f.path}` : f.path));
+      r.append(el("span", "st", f.state.trim() || "M"),
+        el("span", null, f.from ? `${visible(f.from)} -> ${visible(f.path)}` : visible(f.path)));
       list.append(r);
     }
-    const open = el("button", "btn", "Review the diff");
+    const open = el("button", "btn", "Review: keep, undo, commit");
     open.type = "button";
-    open.addEventListener("click", showChanges);
+    open.addEventListener("click", () => showChanges());
     box.append(list, open);
   }
 
-  function showChanges() {
-    const c = lastChanges;
-    const body = $("changesBody");
-    body.replaceChildren();
+  // ------------------------------------------------------------------ the review panel
+  // Every changed file, hunk by hunk: Keep stages a hunk for the next commit, Undo puts it back as it was, Unkeep
+  // takes a kept hunk back out. All of it is git, run by the server on this session's folder only, and every answer
+  // carries the fresh view, so the panel always shows what git says now. These are your own clicks, not gnoc's
+  // actions, so they are not approvals; they are refused while gnoc is working in the folder.
+  function showChanges(path) {
     const s = S.sessions.find((x) => x.id === S.current);
-    $("changesWhere").textContent = s ? `${tilde(s.repo)}${c && c.branch ? ` · against HEAD of ${c.branch}` : ""}` : "";
-    if (!c || !c.diff) {
-      body.append(el("p", "fine", "No tracked changes to show. New files appear in the list once git tracks them."));
-    } else {
-      const pre = el("div", "diff");
-      for (const line of c.diff.split("\n").slice(0, 20000)) {
-        const cls = line.startsWith("diff --git") ? "f" : line.startsWith("@@") ? "h"
-          : line.startsWith("+") && !line.startsWith("+++") ? "a" : line.startsWith("-") && !line.startsWith("---") ? "d" : "";
-        pre.append(el("div", cls, line || " "));
-      }
-      body.append(pre);
-    }
-    body.append(el("p", "fine", "Read-only. Ask gnoc to commit or revert, and it will ask you before it does."));
+    $("changesWhere").textContent = s ? tilde(s.repo) : "";
+    $("reviewError").textContent = "";
     show("changes");
+    void loadReview(path);
+  }
+
+  let reviewSeq = 0;
+  async function loadReview(path) {
+    const id = S.current;
+    if (!id) return;
+    const seq = ++reviewSeq;
+    let r;
+    try { r = await api("GET", `/api/sessions/${id}/review`); } catch (e) {
+      if (seq === reviewSeq) $("reviewError").textContent = e.message;
+      return;
+    }
+    if (seq !== reviewSeq || id !== S.current) return;
+    renderReview(r, path);
+  }
+
+  async function reviewAct(action, path, hunk, ask) {
+    if (ask && !window.confirm(ask)) return;
+    $("reviewError").textContent = "";
+    const body = { action, path };
+    if (hunk) body.hunk = hunk;
+    try {
+      const r = await api("POST", `/api/sessions/${S.current}/review`, body);
+      renderReview(r.review, path);
+    } catch (e) {
+      $("reviewError").textContent = e.message;
+      void loadReview(path);
+    }
+    loadChanges();
+  }
+
+  const fileId = (i) => `rf-${i}`;
+  function renderReview(r, focusPath) {
+    S.review = r;
+    const body = $("changesBody");
+    const side = $("reviewFiles");
+    body.replaceChildren();
+    side.replaceChildren();
+    const s = S.sessions.find((x) => x.id === S.current);
+    $("changesWhere").textContent = s ? `${tilde(s.repo)}${r.branch ? ` · ${visible(r.branch)}` : ""}` : "";
+    const gnoc = Array.isArray(r.gnoc) ? r.gnoc : [];
+    const byGnoc = new Set(gnoc.map((g) => g.path));
+    const canEdit = r.git && r.editable && !r.busy;
+    // gnoc chat's own record of what it wrote (its /changes), and its /undo, which works with or without git
+    const bar = el("div", "gnocbar");
+    bar.append(el("span", null, gnoc.length ? `gnoc wrote ${gnoc.length} file${gnoc.length === 1 ? "" : "s"} in this conversation.`
+      : Array.isArray(r.gnoc) ? "gnoc has not written a file in this conversation." : "gnoc's own record of what it wrote:"));
+    const own = el("button", "btn sm", "Show gnoc's diff (/changes)");
+    own.type = "button";
+    own.disabled = Boolean(r.busy);
+    own.addEventListener("click", () => { show("session"); void sendText("/changes"); });
+    const undo = el("button", "btn sm undo", "Undo gnoc's last write (/undo)");
+    undo.type = "button";
+    undo.disabled = Boolean(r.busy);
+    undo.addEventListener("click", () => {
+      if (!window.confirm("Undo the last file gnoc wrote in this conversation? A file changed since then is left alone.")) return;
+      void sendText("/undo").then(() => loadReview());
+    });
+    bar.append(el("span", "grow"), own, undo);
+    body.append(bar);
+    if (!r.git) {
+      body.append(el("p", "fine", "This folder is not a git repository, so there is no diff to keep or commit. gnoc's own record above still works: /changes shows what it wrote and /undo puts its last write back."));
+      for (const g of gnoc) {
+        const row = el("div", "line");
+        row.append(el("span", "st", g.state), el("span", "mono", `${visible(g.path)}  +${g.adds} -${g.dels}`));
+        body.append(row);
+      }
+      $("commitForm").hidden = true;
+      return;
+    }
+    if (r.note) body.append(el("p", "fine", `${r.note}.`));
+    if (r.busy) body.append(el("p", "fine", "gnoc is working in this folder. Keep, Undo and Commit come back when it stops."));
+    const files = Array.isArray(r.files) ? r.files : [];
+    if (!files.length) body.append(el("p", "fine", r.head ? "No changes against the last commit." : "Nothing here yet, and no commit."));
+    let focus = null;
+    files.forEach((f, i) => {
+      const nav = el("button");
+      nav.type = "button";
+      nav.title = visible(f.path);
+      nav.append(el("span", "st", f.state.trim() || "M"), el("span", "nm", visible(f.path)));
+      nav.addEventListener("click", () => $(fileId(i)).scrollIntoView({ block: "start" }));
+      side.append(nav);
+      const sec = fileSection(f, i, canEdit, byGnoc.has(f.path));
+      body.append(sec);
+      if (focusPath && f.path === focusPath) focus = sec;
+    });
+    if (r.more) body.append(el("p", "fine", `${r.more} more files are not listed.`));
+    $("commitForm").hidden = !(r.editable);
+    $("commitBtn").disabled = !canEdit;
+    const kept = files.filter((f) => f.kept).length;
+    $("commitNote").textContent = kept ? `${kept} file${kept === 1 ? "" : "s"} with kept changes` : "Nothing kept yet";
+    if (focus) focus.scrollIntoView({ block: "start" });
+  }
+
+  function fileSection(f, i, canEdit, byGnoc) {
+    const sec = el("section", "rfile");
+    sec.id = fileId(i);
+    const head = el("header");
+    head.append(el("span", "st", f.untracked ? "new" : f.state.trim() || "M"), el("span", "path", visible(f.path)));
+    if (byGnoc) head.append(el("span", "tagg", "gnoc"));
+    head.append(el("span", "grow"));
+    const btn = (label, cls, fn) => {
+      const b = el("button", `btn sm ${cls}`, label);
+      b.type = "button";
+      b.disabled = !canEdit;
+      b.addEventListener("click", fn);
+      head.append(b);
+    };
+    if (f.conflict) {
+      // git calls the file conflicted until it is staged: once the markers are gone, Keep file is that staging
+      btn("Keep file", "keep", () => reviewAct("keep", f.path));
+      sec.append(head, el("p", "fine rside", "This file has a merge conflict. Resolve it (no <<<<<<< or >>>>>>> lines left), then keep the whole file."));
+      return sec;
+    }
+    if (f.unkept) {
+      btn("Keep file", "keep", () => reviewAct("keep", f.path));
+      if (f.untracked) btn("Delete file", "undo", () => reviewAct("undo", f.path, null, `Delete ${visible(f.path)}? git does not track it, so this cannot be undone.`));
+      else btn("Undo file", "undo", () => reviewAct("undo", f.path, null, `Put ${visible(f.path)} back as it was kept? Its changes that are not kept are lost.`));
+    }
+    if (f.kept) btn("Unkeep file", "", () => reviewAct("unkeep", f.path));
+    if (f.listed) {
+      // past the review's size budget: shown by name, kept or undone as a whole file
+      btn("Keep file", "keep", () => reviewAct("keep", f.path));
+      sec.append(head, el("p", "fine rside", "Not shown hunk by hunk: this review is already large. Keep, undo or unkeep it as a whole, or commit what you kept and refresh."));
+      return sec;
+    }
+    sec.append(head);
+    if (f.unkept) sec.append(sideBlock(f, f.unkept, false, canEdit));
+    if (f.kept) sec.append(sideBlock(f, f.kept, true, canEdit));
+    return sec;
+  }
+
+  function sideBlock(f, side, kept, canEdit) {
+    const box = el("div", `rside${kept ? " kept" : ""}`);
+    box.append(el("h4", null, kept ? "Kept for the next commit" : f.untracked ? "New file, not kept yet" : "Not kept yet"));
+    for (const m of Array.isArray(side.mode) ? side.mode : []) box.append(el("p", "fine mono", visible(m)));
+    if (side.binary) box.append(el("p", "fine", "A binary file: keep or undo it as a whole."));
+    if (side.big) box.append(el("p", "fine", "Too large to show hunk by hunk: keep or undo it as a whole."));
+    if (side.note) box.append(el("p", "fine", `${side.note}.`));
+    for (const h of Array.isArray(side.hunks) ? side.hunks : []) {
+      const hb = el("div", "hunk");
+      const hh = el("div", "hhead");
+      const lines = Array.isArray(h.lines) ? h.lines : [];
+      hh.append(el("span", "mono", visible(lines[0] || "")));
+      if (h.id) {
+        const mk = (label, cls, action, ask) => {
+          const b = el("button", `btn sm ${cls}`, label);
+          b.type = "button";
+          b.disabled = !canEdit;
+          b.addEventListener("click", () => reviewAct(action, f.path, h.id, ask));
+          hh.append(b);
+        };
+        if (kept) mk("Unkeep", "", "unkeep");
+        else {
+          mk("Keep", "keep", "keep");
+          mk("Undo", "undo", "undo", "Undo this change? The lines go back to how they were kept.");
+        }
+      }
+      const pre = el("div", "diff");
+      for (const line of lines.slice(1, 4001)) {
+        const cls = line.startsWith("+") ? "a" : line.startsWith("-") ? "d" : line.startsWith("\\") ? "h" : "";
+        pre.append(el("div", cls, visible(line) || " "));
+      }
+      if (lines.length > 4001) pre.append(el("div", "h", `... ${lines.length - 4001} more lines`));
+      hb.append(hh, pre);
+      box.append(hb);
+    }
+    return box;
+  }
+
+  async function commitKept(e) {
+    e.preventDefault();
+    const msg = $("commitMsg").value;
+    if (!msg.trim()) { $("reviewError").textContent = "Write a commit message first."; $("commitMsg").focus(); return; }
+    $("commitBtn").disabled = true;
+    $("reviewError").textContent = "";
+    try {
+      const r = await api("POST", `/api/sessions/${S.current}/commit`, { message: msg, all: $("commitAll").checked });
+      $("commitMsg").value = "";
+      $("commitAll").checked = false;
+      renderReview(r.review);
+      $("commitNote").textContent = `Committed ${r.commit}.`;
+    } catch (err) {
+      $("reviewError").textContent = err.message;
+      $("commitBtn").disabled = false;
+    }
+    loadChanges();
   }
 
   async function showSettings() {
     show("settings");
+    renderNotify();
     let st;
     try { st = await api("GET", "/api/settings"); } catch { return; }
     $("permFile").textContent = tilde(st.file || "~/.gnoc/permissions.json");
@@ -645,6 +1104,64 @@
     }
     t.append(thead, tb);
     box.append(t);
+  }
+
+  // ------------------------------------------------------------------ notifications
+  // Desktop notifications when gnoc is waiting for a yes or no, or has finished a long answer, while this window is in
+  // the background. Off until the person turns them on in Settings (the browser asks too); the choice is kept in this
+  // browser only. A notification carries text only, and a click brings the window and the session forward.
+  const LONG_TURN_S = 20;
+  const NOTIFY_KEY = "gnoc-code-notify";
+  const notifyOn = () => {
+    try { return window.localStorage.getItem(NOTIFY_KEY) === "on"; } catch { return false; }
+  };
+  const live = (ev) => typeof ev.ts === "number" && ev.ts >= S.liveSince;
+  function notify(title, body, sid, kind) {
+    if (!notifyOn() || typeof window.Notification !== "function" || window.Notification.permission !== "granted") return;
+    if (!document.hidden && document.hasFocus()) return;
+    try {
+      const n = new window.Notification(title, { body, tag: `gnoc-code-${sid}-${kind}` });
+      n.onclick = () => {
+        window.focus();
+        if (sid && sid !== S.current) openSession(sid);
+        n.close();
+      };
+    } catch { /* a browser that refuses notifications from this page: nothing to show */ }
+  }
+  function renderNotify() {
+    const has = typeof window.Notification === "function";
+    const perm = has ? window.Notification.permission : "unsupported";
+    const on = notifyOn() && perm === "granted";
+    $("notifyBtn").textContent = on ? "Turn off notifications" : "Turn on notifications";
+    $("notifyBtn").disabled = !has || (perm === "denied" && !on);
+    $("notifyNote").textContent = !has ? "This browser does not offer notifications."
+      : perm === "denied" ? "The browser has blocked notifications for this page. Allow them in its site settings."
+        : on ? "On." : "Off.";
+  }
+  async function toggleNotify() {
+    if (notifyOn()) {
+      try { window.localStorage.setItem(NOTIFY_KEY, "off"); } catch { /* kept off for this page only */ }
+      renderNotify();
+      return;
+    }
+    let perm = window.Notification.permission;
+    if (perm === "default") {
+      try { perm = await window.Notification.requestPermission(); } catch { perm = "denied"; }
+    }
+    if (perm === "granted") {
+      try { window.localStorage.setItem(NOTIFY_KEY, "on"); } catch { /* not kept: on until this page closes */ }
+    }
+    renderNotify();
+  }
+  // Another session (not the one on screen) that starts waiting for an answer is seen in the 5-second refresh.
+  function watchOthers(rows) {
+    for (const r of rows) {
+      const before = S.seen.get(r.id);
+      if (before !== undefined && before !== "waiting" && r.status === "waiting" && r.id !== S.current) {
+        notify("gnoc is waiting for you", `In "${r.title}": it wants to do something and needs your yes or no.`, r.id, "ask");
+      }
+      S.seen.set(r.id, r.status);
+    }
   }
 
   // ------------------------------------------------------------------ actions
@@ -1010,6 +1527,14 @@
       });
     }
     $("changesBack").addEventListener("click", () => show(S.current ? "session" : "empty"));
+    $("reviewRefresh").addEventListener("click", () => { $("reviewError").textContent = ""; void loadReview(); });
+    $("commitForm").addEventListener("submit", commitKept);
+    $("usageBox").addEventListener("click", () => document.querySelector(".tab[data-tab=info]").click());
+    $("sessionSearch").addEventListener("input", onSearchInput);
+    $("sessionSearch").addEventListener("keydown", (e) => {
+      if (e.key === "Escape") { e.preventDefault(); $("sessionSearch").value = ""; void runSearch(); }
+    });
+    $("notifyBtn").addEventListener("click", () => { void toggleNotify(); });
     $("settingsBack").addEventListener("click", () => show(S.current ? "session" : "empty"));
     $("openSettings").addEventListener("click", showSettings);
   }

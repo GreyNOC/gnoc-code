@@ -264,6 +264,10 @@ class FakeProc:
     def write(self, data):
         msg = json.loads(data)
         self.sent.append(msg)
+        if self.answer and msg.get("t") == "models":
+            self.sess._on_worker_event({"t": "models", "id": msg["id"], "current": "fake:latest@local",
+                                        "rows": [{"host": "local", "name": "fake:latest", "size": 1,
+                                                  "cloud": False, "current": True}], "missing": []})
         if self.answer and msg.get("t") in ("turn", "command"):
             self.sess._on_worker_event({"t": "turn_start", "id": msg["id"]})
             self.sess._on_worker_event({"t": "answer", "id": msg["id"], "text": "ok"})
@@ -334,6 +338,21 @@ class Supervising(unittest.TestCase):
             sess.message("hello")           # touch() -> save_index() on every event: none of it may raise
         self.assertEqual(sess.status, "idle")
         self.assertTrue(self.sup.save_index())
+
+    def test_the_model_picker_gets_its_catalogue_from_the_worker(self):
+        sess = self.session()
+        got = sess.models()
+        self.assertEqual(got["current"], "fake:latest@local")
+        self.assertEqual([r["name"] for r in got["rows"]], ["fake:latest"])
+        self.assertEqual(sess.proc.sent[-1]["t"], "models")
+        self.assertNotIn("models", [e["t"] for e in sess.events],
+                         "the picker answer belongs to the request, not the transcript")
+
+    def test_a_model_list_that_never_arrives_is_an_error_and_leaves_no_pending_request(self):
+        sess = self.session(answer=False)
+        with self.assertRaises(sessions.SessionError):
+            sess.models(timeout=0.1)
+        self.assertEqual(sess.model_requests, {})
 
     def test_events_are_on_disk_in_the_order_of_their_numbers(self):
         sess = self.session()
@@ -694,6 +713,27 @@ class OneServer(unittest.TestCase):
             status, body = srv.api("GET", "/api/browse?path=")
             self.assertEqual(status, 200)
             self.assertEqual([d["name"] for d in body["dirs"]], ["plain"])
+        finally:
+            srv.cleanup()
+
+    def test_archiving_from_the_window_removes_it_and_keeps_its_log(self):
+        srv = Server()
+        try:
+            srv.login()
+            repo = tempfile.mkdtemp(dir=srv.home)
+            status, s = srv.api("POST", "/api/sessions", {"repo": repo})
+            self.assertEqual(status, 201, s)
+            sid = s["id"]
+            self.assertEqual(srv.api("POST", f"/api/sessions/{sid}/archive", {})[0], 200)
+            _, state = srv.api("GET", "/api/state")
+            self.assertEqual([x["id"] for x in state["sessions"]], [])
+            index = paths.read_json(os.path.join(srv.data, "sessions", "index.json"))
+            self.assertEqual([m["id"] for m in index["sessions"] if m.get("archived")], [sid],
+                             "archiving keeps the record on disk")
+            self.assertTrue(os.path.isdir(os.path.join(srv.data, "sessions", sid)),
+                            "the conversation folder stays on disk")
+            self.assertEqual(srv.api("GET", f"/api/sessions/{sid}/changes")[0], 404,
+                             "an archived session is not reachable from the window")
         finally:
             srv.cleanup()
 

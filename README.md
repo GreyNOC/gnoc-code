@@ -49,7 +49,7 @@ and to Settings > Apps.
 - Windows may say "Windows protected your PC", because the file is not code-signed yet: choose **More info**,
   then **Run anyway**. Check your download first (below).
 - A record of each run is in `%LOCALAPPDATA%\Programs\gnoc-code\setup\install-log.txt`.
-- `gnoc-code-setup.exe /S` installs with no window at all (it does not install WSL in that mode).
+- `gnoc-code-<version>-windows-setup.exe /S` installs with no window at all (it does not install WSL in that mode).
 
 ### Windows 10 and 11, as a zip of scripts: `gnoc-code-<version>-windows.zip`
 
@@ -129,8 +129,16 @@ missing. **It asks before it installs anything.**
   Under the box the window says what Start will do before you press it. gnoc code never creates a folder inside a system folder (/etc, /usr and the like, /home itself, or a
   whole drive such as /mnt/c), never more than four new folders at a time, and never with a name Windows cannot
   hold (`< > : " / \ | ? *`, or a trailing dot). `GNOC_CODE_DOWNLOADS` sets a different folder for new projects.
-- **Type what you want done**. Enter sends, Shift+Enter starts a new line. Each tool call gnoc makes shows as
-  a card. Click a card to see its output. The full terminal text of every turn is under **Terminal output**.
+- **Sessions** stay in the sidebar. The **⋯** beside one renames it or pins it to the top (pinned sessions have a
+  group of their own). The **×** archives it: the conversation and its folder stay on disk, and a confirmation is
+  asked first. Archived sessions no longer appear in the list.
+- **Search**: the box above the list searches every open session's name, folder, your messages and gnoc's answers
+  (not tool output), in any case. Each result shows where it matched; click it to open that session at that
+  message. Escape clears it.
+- **Type what you want done**. Enter sends, Shift+Enter starts a new line. The answer appears as the model writes
+  it, and the finished answer replaces that draft (this needs gnoc chat 2026.12.01.1 or later; with an older one the
+  answer appears whole when it is done). Each tool call gnoc makes shows as a card. Click a card to see its output.
+  The full terminal text of every turn is under **Terminal output**.
   An `@path` in your message attaches that file, as it does in gnoc chat (never a secrets file).
 - **Import files**: the **+** link under the box opens your system's file picker. Pick one or more files and
   they are copied into the session's folder and named in your message as `@name`, so gnoc reads them. A file is
@@ -148,14 +156,39 @@ missing. **It asks before it installs anything.**
   - Your own command files (`~/.gnoc/commands/<name>.md`) run as `/<name>`.
 - **Plan first**: gnoc proposes a plan for each message and waits. The **Plan** tab shows the plan and its
   progress, and **Work the plan** starts it.
-- **The bar under the box** shows the model that answers (click it to see or change it) and how full its
-  context is. The **Session** tab has the token counts.
-- **Approvals**: when gnoc wants to change something, it stops and shows exactly what. **Allow once** or
-  **Deny**. Nothing runs until you choose, and no answer within 5 minutes counts as a no.
+- **The bar under the box** shows the tokens this session has used, a meter of how full the model's context is,
+  and the model that answers. The numbers are gnoc chat's own (`/usage`) and follow a long turn as it runs; hover
+  for in and out per model, click for the **Session** tab, which also has the context window's size. gnoc chat
+  counts tokens, not money, so no cost is shown. Click the model to open the picker: every model gnoc chat can see
+  on this computer and your connected computers, plus the cloud providers, with the current one marked. The choice
+  is gnoc chat's own setting.
+- **Approvals**: when gnoc wants to change something, it stops and shows exactly what: the whole command (up to
+  20,000 characters; a longer one says it was cut, and is best denied), and up to 400 rows of an edit's diff.
+  Characters that would draw a line in another order or not at all (bidi controls, zero-width spaces) are shown
+  as codes such as `[U+202E]`. **Allow once** or **Deny**, with a click: the question never takes the keyboard,
+  so a key you were typing cannot answer it. Nothing runs until you choose, and no answer within 5 minutes
+  counts as a no.
 - **Modes**: **Ask** (the default) asks before every change. **Auto-accept edits** lets file edits inside the
   session's folder go ahead, while shell commands, commits and everything else still ask.
 - **Stop** ends the current step, like Ctrl-C in gnoc chat.
-- **Changes**: the session folder's changes against the last commit, as a read-only diff.
+- **Connection**: if the local server stops answering, a banner says it is retrying, and the window keeps the
+  conversation it already has on screen. If the same server answers again, the window picks up where it was. A
+  server that was stopped or restarted has a new address and a new launch link, which a window cannot learn by
+  itself (that is what keeps other pages out), so after about 12 seconds the banner says so: open gnoc code again
+  from its launcher, and the new window shows every session as it was.
+- **Review changes** (the **Changes** tab, then **Review: keep, undo, commit**): every changed file in the
+  session's folder, hunk by hunk. **Keep** marks a hunk for the next commit (it stages it), **Undo** puts it back
+  as it was, and **Unkeep** takes a kept hunk back out. Whole files can be kept or undone too; a new file git does
+  not track yet is deleted by Undo, after a confirmation. **Commit** commits what you kept with your message
+  (**Keep everything first** takes all of it), and never pushes. Files gnoc wrote in this conversation are marked
+  **gnoc**, and **Undo gnoc's last write** runs gnoc chat's own `/undo`, which works in a folder without git too.
+  These are your own clicks, not gnoc's actions, so they do not ask; they wait while gnoc is working in the
+  folder. A file with a merge conflict can be kept as a whole once no conflict marker is left in it, which marks
+  it resolved. Keep, Undo and Commit are offered only when the session's folder is the repository's top folder
+  and holds its own `.git` folder (not a worktree, a submodule, or a `.git` that points somewhere else).
+- **Notifications** (Settings): when the window is in the background, a desktop notification says gnoc is waiting
+  for your yes or no, in any open session, or has finished an answer that took 20 seconds or more. Off until you
+  turn it on; the browser asks too.
 - **Settings**: your standing permission rules, read from gnoc chat's `~/.gnoc/permissions.json`.
 
 ## How it keeps you safe
@@ -164,9 +197,10 @@ gnoc code does not make its own safety decisions. Every turn goes through gnoc c
 approval engine, your deny rules, the scope gate and secret redaction. It uses the same path gnoc chat's
 messenger gateway uses, so an approval only counts when you click **Allow once**. On top of that:
 
-- The window talks only to a server on `127.0.0.1`. That server answers nobody without the one-time link the
-  launcher opens, it refuses requests that name another host or come from another site, and it shows the page
-  under a strict Content Security Policy.
+- The window talks only to a server on `127.0.0.1`. That server shows nothing of yours without the launch link,
+  which is made new each time the server starts and opened by the launcher; it refuses requests, reads as well as
+  changes, that name another host or come from another site or another local port, and it shows the page under a
+  strict Content Security Policy.
 - Text from a model, a tool or a file is always shown as text, never run as page code.
 - The window runs only the slash commands on its own list (`gnoccode/slash.py`). The commands that widen what
   gnoc may do without asking, or that only count when typed at gnoc chat's own keyboard, stay in the terminal:
@@ -174,6 +208,12 @@ messenger gateway uses, so an approval only counts when you click **Allow once**
   `/hooks`, `/sandbox` and `/defender`. A command gnoc code does not know is refused, not passed through, and
   a command that starts work runs under the same approvals as a message.
 - Skip-permissions and auto-approve are not offered in gnoc code.
+- The review panel runs git on the session's folder with everything a repository's own configuration could make
+  it run switched off (hooks, filters, diff drivers, signing programs, background maintenance, fetching). Paths are
+  checked against the folder and never followed through a link, a commit message is never read as an option, and
+  nothing is pushed.
+- A session's worker, and everything its tools started (a dev server started with `&` included), ends when the
+  session is archived or sits idle, and when gnoc code's server stops or is killed.
 
 `SECURITY.md` covers the details and how to report a problem. `PRIVACY.md` lists what leaves your computer.
 
@@ -186,7 +226,8 @@ messenger gateway uses, so an approval only counts when you click **Allow once**
   that drive its screen (`/thoughts`, `/copy`, `/top`).
 - Sharing sessions with `gnoc chat -r`. Each gnoc code session keeps its own gnoc chat conversations, so it
   never changes the goal of a chat open in your terminal. (`/resume` and `/sessions` work inside a session.)
-- Keep or revert per hunk in the Changes view (it is read-only today; `/undo` reverts gnoc's last writes).
+- Asking another model the same question and showing the two answers side by side.
+- A cost in money: gnoc chat reports tokens, not prices.
 - Phone access over your network.
 
 ## Cutting a release

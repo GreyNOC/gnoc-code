@@ -23,14 +23,15 @@ import json
 import os
 import re
 import secrets
-import signal
 import socketserver
-import subprocess
 import threading
 import time
 import urllib.parse
 
 from . import paths, slash
+# re-exported: the read-only git plumbing lived here before 0.5.0, and the tests reach it through this module
+from .gitsafe import (GIT_OUT_MAX, GIT_TIMEOUT_S, GitRefused, _filter_overrides, _parse_status,  # noqa: F401
+                      _run_capped, git_changes)
 from .sessions import (ID_RE, IMPORT_MAX_BYTES, ImportCut, MissingFolder, NotFoundError, SessionError, browse,
                        places, plan_folder)
 
@@ -57,8 +58,6 @@ SECURITY_HEADERS = {
     "Cross-Origin-Resource-Policy": "same-origin",
     "Permissions-Policy": "camera=(), microphone=(), geolocation=(), usb=(), serial=()",
 }
-GIT_TIMEOUT_S = 10
-GIT_OUT_MAX = 2 << 20
 
 
 class App:
@@ -151,144 +150,6 @@ def peer_allowed(owner, me=None):
     return owner is None or (owner != ABSENT and owner in (me, 0))
 
 
-class GitRefused(Exception):
-    pass
-
-
-def _run_capped(cmd, cap, timeout, env):
-    """stdout of a command, at most `cap` bytes: past that, or past `timeout`, it is killed. None on failure.
-    (subprocess's own capture reads everything into memory before any limit can apply.)"""
-    try:
-        p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                             env=env, start_new_session=True)
-    except OSError:
-        return None
-
-    def kill():
-        # the whole group: a child the command started holds the pipe open, and reading would wait for it
-        try:
-            os.killpg(p.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            p.kill()
-
-    killer = threading.Timer(timeout, kill)
-    killer.daemon = True
-    killer.start()
-    try:
-        out = p.stdout.read(cap + 1)
-        cut = len(out) > cap
-        if cut:
-            kill()
-        p.stdout.close()
-        code = p.wait()
-    except OSError:
-        kill()
-        p.wait()
-        return None
-    finally:
-        killer.cancel()
-    if cut:
-        return out[:cap]
-    return out if code == 0 else None
-
-
-def _filter_overrides(repo, env):
-    """-c options that switch off every content filter this repository's own configuration defines.
-
-    `git status` and `git diff` run a file's clean filter to compare it, and a filter is a program named in
-    configuration: a folder that arrives with its own .git (an unpacked archive, a copied tree) can name any
-    program and have .gitattributes send every file through it. So each filter defined outside your own
-    configuration (the repository's config, its worktree config, anything those include) is set to nothing on the
-    command line, which outranks the repository. A filter from your own ~/.gitconfig or the system's (git-lfs) is
-    yours and stays, unless the repository redefines it. A filter name that cannot be written on a command line
-    is not worked around: git is not run on that repository at all."""
-    base = ["git", "-C", repo, "config", "--includes", "--name-only", "--get-regexp", r"^filter\."]
-    scoped = _run_capped(base[:4] + ["--show-scope"] + base[4:], 1 << 20, GIT_TIMEOUT_S, env)
-    names = set()
-    if scoped is not None:
-        # split on "\n" alone: str.splitlines() also cuts at U+2028, U+0085, VT and FS, which a filter's name may
-        # hold, and a name cut in two is overridden under neither half
-        for line in scoped.decode("utf-8", "replace").split("\n"):
-            scope, _, key = line.partition("\t")
-            if scope not in ("global", "system") and key.startswith("filter.") and "." in key[7:]:
-                names.add(key[7:].rsplit(".", 1)[0])
-    else:
-        # no --show-scope (git before 2.26), or no filters at all (exit 1): without scopes, every filter goes
-        plain = _run_capped(base, 1 << 20, GIT_TIMEOUT_S, env)
-        for key in (plain or b"").decode("utf-8", "replace").split("\n"):
-            if key.startswith("filter.") and "." in key[7:]:
-                names.add(key[7:].rsplit(".", 1)[0])
-    out = []
-    for name in sorted(names):
-        if not name or re.search(r"[=\x00-\x1f\x7f-\x9f\u2028\u2029]", name) or len(name) > 200:
-            raise GitRefused("this repository's git configuration defines a content filter gnoc code cannot "
-                             "switch off, so gnoc code does not read it with git")
-        for part, value in (("clean", ""), ("smudge", ""), ("process", ""), ("required", "false")):
-            out += ["-c", f"filter.{name}.{part}={value}"]
-    return out
-
-
-def _parse_status(status):
-    """`git status --porcelain=v1 -z`: 'XY path', and for a rename or a copy the old path as the next field."""
-    files, fields, i = [], status.split("\0"), 0
-    while i < len(fields):
-        entry = fields[i]
-        i += 1
-        if len(entry) <= 3:
-            continue
-        row = {"state": entry[:2], "path": entry[3:]}
-        if entry[0] in "RC" or entry[1] in "RC":
-            if i < len(fields):
-                row["from"] = fields[i]
-            i += 1
-        files.append(row)
-    return files
-
-
-def git_changes(repo):
-    """The session folder's changes against HEAD, read-only. A repo is untrusted input: its config can name
-    an fsmonitor or a hook that runs a program, a diff driver or textconv that runs another, and a content filter
-    that runs a third. All are switched off on the command line, which outranks the repo's own config, and
-    submodules are not entered (git would run inside each with that submodule's own configuration)."""
-    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
-    for k in [k for k in env if k.startswith("GIT_") and k not in ("GIT_TERMINAL_PROMPT", "GIT_OPTIONAL_LOCKS")]:
-        env.pop(k)      # GIT_DIR, GIT_WORK_TREE, GIT_CONFIG_*: this is about the folder, not the caller's shell
-    # protocol.allow=never and GIT_NO_LAZY_FETCH: a repository marked as a partial clone fetches a missing object
-    # while it diffs, and the fetch runs the program its remote's uploadpack names. Nothing here may fetch.
-    env["GIT_NO_LAZY_FETCH"] = "1"
-    base = ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "diff.external=",
-            "-c", "protocol.allow=never", "--no-optional-locks", "-C", repo]
-
-    def run(*args, extra=()):
-        out = _run_capped(base[:1] + list(extra) + base[1:] + list(args), GIT_OUT_MAX, GIT_TIMEOUT_S, env)
-        return None if out is None else out.decode("utf-8", "replace")
-
-    inside = run("rev-parse", "--is-inside-work-tree")
-    if not inside or inside.strip() != "true":
-        return {"git": False, "files": [], "diff": ""}
-    try:
-        off = _filter_overrides(repo, env)
-    except GitRefused as e:
-        return {"git": True, "branch": "", "files": [], "diff": "", "note": str(e)}
-    head = run("rev-parse", "--verify", "--quiet", "HEAD^{commit}")
-    if head:
-        branch = (run("rev-parse", "--abbrev-ref", "HEAD") or "").strip()
-        against = "HEAD"
-    else:
-        # no commit yet, the usual state of a folder gnoc just made: the branch is still named, and the diff is
-        # against the empty tree, so what has been added shows
-        branch = (run("symbolic-ref", "--short", "-q", "HEAD") or "").strip()
-        against = (run("hash-object", "-t", "tree", "/dev/null") or "").strip()
-    status = run("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=all",
-                 extra=off) or ""
-    files = _parse_status(status)
-    diff = ""
-    if against:
-        diff = run("diff", against, "--no-color", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all",
-                   "-M", "--stat", "-p", extra=off) or ""
-    return {"git": True, "branch": branch, "files": files[:2000], "diff": diff}
-
-
 class Handler(http.server.BaseHTTPRequestHandler):
     server_version = "gnoc-code"
     sys_version = ""
@@ -323,11 +184,32 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def _fail(self, status, message):
         self._json(status, {"error": message})
 
+    def send_error(self, code, message=None, explain=None):
+        """The standard library's own refusals (an unknown method such as HEAD or TRACE, a request line it cannot
+        read) are an HTML page without this server's security headers. They are answered like every other refusal
+        here: JSON, the same headers, and the connection closed."""
+        self.close_connection = True
+        try:
+            self._fail(code, str(message or "refused")[:200])
+        except OSError:
+            pass
+
     def _host_ok(self):
         return self.headers.get("Host", "") in self.app.hosts
 
     def _authed(self):
         return self.app.cookie_ok(_cookie_from(self.headers.get("Cookie")))
+
+    def _read_allowed(self):
+        """For every /api read: not a request another site's page made. The cookie is SameSite=Strict, but every
+        port on 127.0.0.1 is the SAME site, so a page served by any other local server (a dev server the agent
+        started, for one) would send it along. The answer is unreadable to such a page, yet a read can still start a
+        session's worker (the model picker) or hold a stream open. The launcher's own health check sends neither
+        header and is let through."""
+        origin = self.headers.get("Origin")
+        if origin is not None and origin not in self.app.origins:
+            return False
+        return self.headers.get("Sec-Fetch-Site") in (None, "same-origin", "none")
 
     def _write_allowed(self):
         """For anything that changes state: our own origin, our custom header, and not a cross-site fetch."""
@@ -420,6 +302,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self._fail(404, "not found")
             self._headers(200, ctype, len(body))
             return self.wfile.write(body)
+        if url.path.startswith("/api/") and not self._read_allowed():
+            return self._fail(403, "refused")
         if url.path == "/api/health":
             # busy: a turn is running or waiting on an approval. A newer gnoc code replaces an older server only
             # when it is not busy (cli.running_url), so an upgrade never cuts a turn off.
@@ -455,7 +339,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except SessionError as e:
                 return self._json(200, {"action": "error", "error": str(e)})
             return self._json(200, {"action": action, "path": folder})
-        m = re.fullmatch(r"/api/sessions/([0-9a-f]{16})/(events|changes)", url.path)
+        if url.path == "/api/search":
+            # The sidebar's search across sessions: read only, and like the folder preview always 200, so a search
+            # that is too long or empty is an answer in words and not a failed request.
+            text = (urllib.parse.parse_qs(url.query).get("q") or [""])[0]
+            try:
+                return self._json(200, {"results": self.app.sup.search(text)})
+            except SessionError as e:
+                return self._json(200, {"results": [], "error": str(e)})
+        m = re.fullmatch(r"/api/sessions/([0-9a-f]{16})/(events|changes|models|review)", url.path)
         if not m:
             return self._fail(404, "not found")
         try:
@@ -464,6 +356,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._fail(404, str(e))
         if m.group(2) == "changes":
             return self._json(200, git_changes(sess.meta["repo"]))
+        if m.group(2) == "review":
+            return self._json(200, sess.review())
+        if m.group(2) == "models":
+            try:
+                return self._json(200, sess.models())
+            except SessionError as e:
+                return self._fail(503, str(e))
         q = urllib.parse.parse_qs(url.query)
         first = (q.get("after") or ["0"])[0]
         after = int(first) if re.fullmatch(r"[0-9]{1,18}", first) else 0
@@ -571,7 +470,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 # not there yet: the window asks the person, and sends create: true if they say yes
                 return self._json(409, {"error": str(e), "missing": e.path})
             return self._json(201, dict(sess.public(), created_folder=sess.folder_created))
-        m = re.fullmatch(r"/api/sessions/([0-9a-f]{16})/(message|approve|interrupt|mode|archive)", path)
+        m = re.fullmatch(r"/api/sessions/([0-9a-f]{16})/(message|approve|interrupt|mode|archive|rename|pin|review|"
+                         r"commit)", path)
         if not m or not ID_RE.match(m.group(1)):
             return self._fail(404, "not found")
         sess = sup.get(m.group(1))
@@ -587,6 +487,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if action == "mode":
             sess.set_mode(body.get("mode"))
             return self._json(200, {"ok": True})
+        if action == "rename":
+            sess.rename(body.get("title"))
+            return self._json(200, {"ok": True, "title": sess.meta["title"]})
+        if action == "pin":
+            sess.set_pinned(body.get("pinned") is True)
+            return self._json(200, {"ok": True, "pinned": sess.meta.get("pinned") is True})
+        if action == "review":
+            # Keep, Undo or Unkeep one hunk or one file. The answer carries the fresh review, so the panel redraws
+            # from what git says now and never from what it thought before the click.
+            hunk = body.get("hunk")
+            sess.review_act(body.get("action"), body.get("path"), hunk if hunk is not None else None)
+            return self._json(200, {"ok": True, "review": sess.review()})
+        if action == "commit":
+            got = sess.review_commit(body.get("message"), body.get("all") is True)
+            return self._json(200, dict(got, ok=True, review=sess.review()))
         sup.archive(sess.id)
         return self._json(200, {"ok": True})
 

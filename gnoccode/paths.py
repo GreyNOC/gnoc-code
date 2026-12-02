@@ -98,6 +98,12 @@ def write_json_private(path, obj):
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(obj, fh, indent=1, sort_keys=True)
             fh.write("\n")
+            # on disk before the rename: a power cut after os.replace must find the new file whole, not empty
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass        # a file system that cannot sync still gets the write; only the guarantee is lost
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
     except BaseException:

@@ -30,7 +30,9 @@ class Release(unittest.TestCase):
         os.mkdir(os.path.join(self.tmp, "downloads"))
         self.site = os.path.join(self.tmp, "downloads", "gnoc-code")
         self.env = dict(os.environ, GNOC_CODE_TESTING="1", GNOC_CODE_TEST_RELEASE_KEY=self.pub, GNOC_SIGNING_KEY=self.key,
-                        GNOC_CODE_SITE_DIR=self.site)
+                        GNOC_CODE_SITE_DIR=self.site,
+                        # never the repository's dist/: that is the signed release (release.py refuses it in a test)
+                        GNOC_CODE_DIST=os.path.join(self.tmp, "dist"))
         self.env.pop("GNOC_CODE_RELEASE_NOTES", None)
 
     def tearDown(self):

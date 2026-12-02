@@ -31,6 +31,18 @@ class H(BaseHTTPRequestHandler):
                 msg = {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "write_file", "arguments": {"path": at.group(1), "content": "x\n"}}}]}
             elif "write outside" in json.dumps(msgs) and not used:
                 msg = {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "write_file", "arguments": {"path": "../outside.txt", "content": "x\n"}}}]}
+            elif "run the long command" in json.dumps(msgs) and not used:
+                # an approval whose command is longer than any preview: the part that matters is at the very end
+                cmd = "echo " + "A" * 3000 + " ; rm -f precious.txt"
+                msg = {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "bash", "arguments": {"command": cmd}}}]}
+            elif "run the hidden command" in json.dumps(msgs) and not used:
+                # bidi and zero-width characters: what is drawn must not be what is hidden
+                cmd = "rm -f precious.txt \u202e# txt.eman-elif-ruoy wohs\u202c \u200b"
+                msg = {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "bash", "arguments": {"command": cmd}}}]}
+            elif "start a sleeper" in json.dumps(msgs) and not used:
+                # a background process the way a dev server is started: it leaves the shell's process group
+                tag = re.search(r"start a sleeper (\d+\.\d+)", json.dumps(msgs)).group(1)
+                msg = {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "bash", "arguments": {"command": f"nohup sleep {tag} >/dev/null 2>&1 &"}}}]}
             elif "write a file" in json.dumps(msgs) and not used:
                 msg = {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "write_file", "arguments": {"path": "hello.txt", "content": "hi\n"}}}]}
             else:

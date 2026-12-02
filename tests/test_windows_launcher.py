@@ -20,6 +20,16 @@ import zipfile
 from helpers import ROOT
 
 VERSION = open(os.path.join(ROOT, "VERSION")).read().strip()
+
+
+def built(name):
+    """A package from the SCRATCH build the package tests share (never the repository's dist/, which holds the
+    signed release), built once on first use."""
+    import test_packages
+    path = os.path.join(test_packages.DIST, name)
+    if not os.path.isfile(path):
+        test_packages.build()
+    return path
 PWSH = os.environ.get("PWSH") or shutil.which("pwsh")
 
 # wsl.exe, as far as the launcher uses it. `-d NAME` must be the bare name: the real wsl.exe keeps quotes as part
@@ -74,7 +84,7 @@ exit $LASTEXITCODE
 class Launcher(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        subprocess.run(["python3", os.path.join(ROOT, "build.py")], check=True, stdout=subprocess.DEVNULL, cwd=ROOT)
+        built(f"gnoc-code-{VERSION}-windows-portable.zip")   # the scratch build, never the repository's dist/
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="gnoc-code-launcher-")
@@ -134,7 +144,7 @@ class Launcher(unittest.TestCase):
 
     def extract_portable(self, folder):
         dest = os.path.join(self.tmp, folder)
-        with zipfile.ZipFile(os.path.join(ROOT, "dist", f"gnoc-code-{VERSION}-windows-portable.zip")) as zf:
+        with zipfile.ZipFile(built(f"gnoc-code-{VERSION}-windows-portable.zip")) as zf:
             zf.extractall(dest)
         return os.path.join(dest, f"gnoc-code-{VERSION}-windows-portable")
 

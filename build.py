@@ -31,7 +31,9 @@ import time
 import zipfile
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-DIST = os.path.join(ROOT, "dist")
+# GNOC_CODE_DIST moves the output. The package tests set it to a scratch folder: building into dist/ for a test
+# run wiped the SIGNED release sitting there, signatures included (2026-12-01).
+DIST = os.environ.get("GNOC_CODE_DIST") or os.path.join(ROOT, "dist")
 VERSION = open(os.path.join(ROOT, "VERSION"), encoding="utf-8").read().strip()
 RUNTIME = ["gnoc-code", "gnoccode", "web", "VERSION", "LICENSE", "README.md", "CHANGELOG.md", "SECURITY.md",
            "PRIVACY.md", "THIRD-PARTY-NOTICES.md", "install.sh", "uninstall.sh", "gnoc-code.png", "gnoc-code.desktop"]

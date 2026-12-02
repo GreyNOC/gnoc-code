@@ -50,6 +50,68 @@ class EngineTurns(unittest.TestCase):
         self.assertEqual(ready["gnoc_version"], want)
         self.wait_for(sid, "turn_end", after=ready["seq"])
 
+    def test_the_model_picker_lists_the_models_gnoc_chat_can_see(self):
+        sid, _ = self.new_session()
+        status, cat = self.srv.api("GET", f"/api/sessions/{sid}/models")
+        self.assertEqual(status, 200, cat)
+        self.assertIn("fake:latest", [r["name"] for r in cat["rows"]])
+        self.assertTrue(any(r["current"] for r in cat["rows"]), cat)
+        # the picker request must not disturb the worker: the next turn still runs
+        self.send(sid, "hello")
+        self.wait_for(sid, "turn_end")
+
+    def test_the_answer_streams_while_it_is_written(self):
+        """With a gnoc chat that has the stream sink, pieces of the answer arrive while the model is still writing,
+        before any answer event; they never reach the session's log on disk. With an older one, none arrive and the
+        answer comes whole at the end, as before 0.5.0."""
+        from helpers import GNOC_CHAT
+        with open(os.path.join(GNOC_CHAT, "scripts", "gnoc_core", "agent.py")) as fh:
+            has_sink = "stream_sink" in fh.read()
+        sid, _ = self.new_session()
+        if not has_sink:
+            self.send(sid, "hello there")
+            evs, _ = self.wait_for(sid, "turn_end")
+            self.assertNotIn("stream", [e["t"] for e in evs])
+            self.assertIn("answer", [e["t"] for e in evs])
+            return
+        self.send(sid, "please answer slowly")
+        evs, first = self.wait_for(sid, "stream")
+        evs, second = self.wait_for(sid, "stream", after=first["seq"])
+        self.assertEqual(second["id"], first["id"])
+        self.assertNotIn("answer", [e["t"] for e in evs], "the pieces came after the answer, not while it was written")
+        self.assertRegex(first["text"] + second["text"], r"word\d+ ")
+        self.srv.api("POST", f"/api/sessions/{sid}/interrupt")
+        self.wait_for(sid, "turn_end", after=second["seq"])
+        with open(os.path.join(self.srv.data, "sessions", sid, "events.jsonl")) as fh:
+            self.assertNotIn('"t": "stream"', fh.read())
+        later = self.srv.events(sid, lambda e: any(x["t"] == "turn_end" for x in e), timeout=10)
+        self.assertNotIn("stream", [e["t"] for e in later], "a window opened later replays the draft")
+
+    def test_the_status_carries_the_usage_meter(self):
+        sid, _ = self.new_session()
+        self.send(sid, "hello there")
+        evs, _ = self.wait_for(sid, "turn_end")
+        status = [e for e in evs if e["t"] == "status"][-1]
+        self.assertGreater(status["window"], 0)
+        self.assertGreaterEqual(status["usage"]["calls"], 1)
+        self.assertGreaterEqual(len(status["usage"]["models"]), 1)
+        self.assertNotIn("cost", status["usage"], "gnoc chat reports no cost, so none may be made up")
+
+    def test_the_review_marks_what_gnoc_wrote_and_undo_puts_it_back(self):
+        sid, repo = self.new_session()
+        self.send(sid, "please write a file hello.txt")
+        _, ask = self.wait_for(sid, "approval")
+        self.srv.api("POST", f"/api/sessions/{sid}/approve", {"id": ask["id"], "yes": True})
+        _, end = self.wait_for(sid, "turn_end", after=ask["seq"])
+        status, r = self.srv.api("GET", f"/api/sessions/{sid}/review")
+        self.assertEqual(status, 200, r)
+        self.assertIn("hello.txt", [g["path"] for g in r["gnoc"]], "gnoc chat's own record was not read")
+        self.assertIn("hello.txt", [f["path"] for f in r["files"]])
+        # the panel's "Undo gnoc's last write" is gnoc chat's own /undo, sent as a command
+        self.send(sid, "/undo")
+        self.wait_for(sid, "turn_end", after=end["seq"])
+        self.assertFalse(os.path.exists(os.path.join(repo, "hello.txt")))
+
     def test_yes_runs_the_action(self):
         sid, repo = self.new_session()
         self.send(sid, "please write a file hello.txt")

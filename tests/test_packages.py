@@ -1,4 +1,5 @@
 """The release packages: reproducible, complete, nothing extra, and they install and uninstall cleanly."""
+import atexit
 import hashlib
 import os
 import shutil
@@ -12,13 +13,18 @@ import zipfile
 from helpers import ROOT
 
 VERSION = open(os.path.join(ROOT, "VERSION")).read().strip()
-DIST = os.path.join(ROOT, "dist")
+# A scratch folder, never the repo's dist/: that is where the signed release lives, and a test build there
+# deleted it, signatures and all (2026-12-01). build.py reads GNOC_CODE_DIST.
+DIST = tempfile.mkdtemp(prefix="gnoc-code-test-dist-")
+atexit.register(shutil.rmtree, DIST, ignore_errors=True)
+os.environ["GNOC_CODE_DIST"] = DIST
 sys.path.insert(0, ROOT)
 import build as build_module  # noqa: E402
 
 
 def build():
-    subprocess.run(["python3", os.path.join(ROOT, "build.py")], check=True, stdout=subprocess.DEVNULL, cwd=ROOT)
+    subprocess.run(["python3", os.path.join(ROOT, "build.py")], check=True, stdout=subprocess.DEVNULL, cwd=ROOT,
+                   env=dict(os.environ, GNOC_CODE_DIST=DIST))
     return {f: hashlib.sha256(open(os.path.join(DIST, f), "rb").read()).hexdigest() for f in sorted(os.listdir(DIST))}
 
 

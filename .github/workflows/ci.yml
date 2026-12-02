@@ -24,7 +24,7 @@ jobs:
         # the two window tests are skipped
         run: python -m pip install ruff mypy shellcheck-py playwright
       - name: check
-        env: {GNOC_CHAT_APP: "${{ github.workspace }}/greynoc/gnoc-chat"}
+        env: {GNOC_CHAT_APP: "${{ github.workspace }}/greynoc/gnoc-chat", GNOC_CODE_DIST: "${{ github.workspace }}/gnoc-code/dist"}
         run: gnoc-code/ci/check.sh
       - uses: actions/upload-artifact@v4
         if: matrix.python == '3.12'

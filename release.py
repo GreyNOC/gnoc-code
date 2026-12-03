@@ -21,6 +21,10 @@ What it does, in order:
      hash itself before it offers anything, so a folder this did not write is never served.
   5. --github: creates the GitHub release (or adds to it) with the gh command.
 
+Post-quantum. Once the release's ML-DSA-65 public key is pinned (gnoccode/mldsa.py RELEASE_PQ_KEY), step 2 also
+writes manifest-mldsa.sig, a FIPS 204 signature over the same bytes under the context "gnoc-code-release", and
+`verify` refuses a folder without a good one. Its key is derived from the same seed, so nothing else is needed.
+
 The key is the one that signs gnoc chat (~/.config/gnoc-release/signing.key, or GNOC_SIGNING_KEY), in the same
 passphrase-locked file. The passphrase is asked for at a terminal and nowhere else: there is deliberately no
 environment variable or file that supplies it, so nothing unattended can sign a release. A release whose
@@ -40,7 +44,7 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
-from gnoccode import ed25519  # noqa: E402
+from gnoccode import ed25519, mldsa  # noqa: E402
 
 # GNOC_CODE_DIST moves the folder (build.py reads the same variable). A TEST run must move it: with a test key
 # and the real dist/, the suite re-signed the shipped release with a throwaway key and left it unverifiable.
@@ -132,6 +136,9 @@ def signing_seed():
             sys.exit("the release key stayed locked; nothing was signed")
     if ed25519.public_key(seed).hex() != release_key():
         sys.exit(f"{SIGNING_KEY} is not the release key (its public half is not the pinned one); nothing was signed")
+    pq = mldsa.pinned_key()
+    if pq and mldsa.public_key(mldsa.seed_from(seed)) != pq:
+        sys.exit("the pinned post-quantum key (gnoccode/mldsa.py) is not this release key's; nothing was signed")
     return seed
 
 
@@ -195,6 +202,15 @@ def verify(folder):
         return [f"manifest or signature unreadable: {e}"]
     if not ed25519.verify(bytes.fromhex(release_key()), raw, sig):
         bad.append("manifest.json.sig does not verify against the release key")
+    pq = mldsa.pinned_key()
+    if pq:   # with the post-quantum key pinned, a release is one both keys signed
+        try:
+            with open(os.path.join(folder, mldsa.SIG_FILE), encoding="ascii") as fh:
+                pq_sig = base64.b64decode(fh.read().strip(), validate=True)
+        except (OSError, ValueError):
+            pq_sig = b""
+        if not mldsa.verify(pq, raw, pq_sig, mldsa.CONTEXT_GNOC_CODE):
+            bad.append(f"{mldsa.SIG_FILE} is missing or does not verify against the pinned post-quantum key")
     if not isinstance(m, dict) or m.get("name") != "gnoc-code" or not VERSION_RE.match(str(m.get("version", ""))):
         return bad + ["the manifest is not a gnoc code release"]
     files = m.get("files") if isinstance(m.get("files"), dict) else {}
@@ -242,6 +258,18 @@ def sign(folder):
         fh.write(base64.b64encode(ed25519.sign(seed, raw)).decode() + "\n")
     with open(os.path.join(folder, "manifest-ssh.sig"), "w", encoding="ascii") as fh:
         fh.write(sshsig(seed, raw))
+    pq_path = os.path.join(folder, mldsa.SIG_FILE)
+    if mldsa.pinned_key():
+        with open(pq_path, "w", encoding="ascii") as fh:
+            fh.write(base64.b64encode(mldsa.sign(mldsa.seed_from(seed), raw, mldsa.CONTEXT_GNOC_CODE)).decode() + "\n")
+    elif os.path.exists(pq_path):
+        os.unlink(pq_path)   # never leave an older run's signature beside a manifest it does not sign
+
+
+def signed_names(folder):
+    """The signed files a release folder holds: the four every release has, and the post-quantum signature
+    when this release carries one."""
+    return list(SIGNED) + ([mldsa.SIG_FILE] if os.path.exists(os.path.join(folder, mldsa.SIG_FILE)) else [])
 
 
 def _vtuple(v):
@@ -273,7 +301,7 @@ def publish_site(manifest, site):
     if not os.path.isdir(parent):
         sys.exit(f"{parent} is not there. Set GNOC_CODE_SITE_DIR to the website's public/downloads/gnoc-code "
                  "folder; nothing was published.")
-    names = [meta["file"] for meta in manifest["files"].values()] + list(SIGNED)
+    names = [meta["file"] for meta in manifest["files"].values()] + signed_names(DIST)
     stage = tempfile.mkdtemp(prefix=".gnoc-code-stage-", dir=parent)
     try:
         for name in names:
@@ -301,7 +329,7 @@ def publish_github(manifest):
         sys.exit("the gh command is not installed, so nothing was uploaded to GitHub")
     tag = f"v{manifest['version']}"
     assets = [os.path.join(DIST, meta["file"]) for meta in manifest["files"].values()]
-    assets += [os.path.join(DIST, n) for n in SIGNED]
+    assets += [os.path.join(DIST, n) for n in signed_names(DIST)]
     exists = subprocess.run([gh, "release", "view", tag, "-R", REPO], capture_output=True).returncode == 0
     if exists:
         subprocess.run([gh, "release", "upload", tag, "-R", REPO, "--clobber", *assets], check=True)

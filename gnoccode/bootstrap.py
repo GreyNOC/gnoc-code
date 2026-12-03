@@ -25,7 +25,7 @@ import tempfile
 import time
 import urllib.request
 
-from . import ed25519, paths
+from . import ed25519, mldsa, paths
 
 RELEASE_KEY = "8a983eb6c416a99d923943f04ca20195c95c3c2d99cd895c00e838dfdf2ce0b9"
 DOWNLOADS = "https://chat.grey-noc.com/downloads/gnoc-chat/"
@@ -223,6 +223,16 @@ def signed_manifest():
     if not ed25519.verify(_release_key(), raw, sig):
         raise SetupError("the release on the download page is not signed with the GreyNOC release key; "
                          "nothing was downloaded")
+    pq = mldsa.pinned_key()
+    if pq:   # a copy that knows the release's post-quantum key takes nothing without that signature as well
+        try:
+            pq_sig = base64.b64decode(_get(base + mldsa.SIG_FILE, 8192).decode("ascii", "replace").strip(),
+                                      validate=True)
+        except Exception:  # noqa: BLE001 - missing, unreadable or not base64: all of them are "not signed"
+            pq_sig = b""
+        if not mldsa.verify(pq, raw, pq_sig, mldsa.CONTEXT_GNOC_CHAT):
+            raise SetupError("the release on the download page is not signed with both GreyNOC release keys; "
+                             "nothing was downloaded")
     try:
         m = json.loads(raw.decode("utf-8"))
     except ValueError:

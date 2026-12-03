@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.5.1, 2026-12-03
+
+Releases are signed twice.
+
+- **A post-quantum signature beside the Ed25519 one.** Every gnoc code and gnoc chat release now also carries
+  `manifest-mldsa.sig`, an ML-DSA-65 signature (FIPS 204) over the same manifest. Ed25519 can be forged by a large
+  quantum computer and ML-DSA cannot, so forging a release now needs both broken.
+- The first run takes a gnoc chat download only when both signatures check. A download address that serves a
+  release without the second signature is refused with "not signed with both GreyNOC release keys".
+- `release.py verify` refuses a folder whose `manifest-mldsa.sig` is missing or wrong.
+- The ML-DSA code is plain Python (`gnoccode/mldsa.py`), with no new dependency, and is held to two other
+  implementations byte for byte.
+
 ## 0.5.0, 2026-12-01
 
 The coding-window pass: review gnoc's changes hunk by hunk and commit them, watch the answer as it is written, find

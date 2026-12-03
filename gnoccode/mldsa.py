@@ -13,8 +13,49 @@ import hmac
 import os
 
 # The public half of the release's ML-DSA-65 key (1952 bytes as hex), from `gnoc_release.py key-pq` in gnoc chat's
-# release tooling. Empty until that key is pinned: nothing then asks for or writes the second signature.
-RELEASE_PQ_KEY = ""
+# release tooling (pinned 2026-12-03). Were it empty, nothing would ask for or write the second signature.
+RELEASE_PQ_KEY = (
+    "4770a1443c134262277b298db2bbe711946f19d71ab0d7dfce47c95c231761cf34fae3e0cc4404e7b3f6aaf31365467b6804"
+    "e04544d9998ebe3bc8a2eeea6e367dc46488578eb5b8dc6b7a5763cb9866d2eaf742230c558af8c09cd63030eec2660db289"
+    "d010135ee076b773d1f0060629703459c74a655ea159928b8f2df54c1582db5670ce563e13127c6b6c2230aa95c3507eb445"
+    "0556b29d469d567215260cd6b3a5f02f21ac6d6157d7779a01bcf363fca8ac3de1eb897fb253e3a5be7914cdc4751791e90d"
+    "f1721bc76fe1b335d2b09bc749a1f8cfcabe4d354cfe148d6cfdd12f902fd2df34b83dd34f06736fcd35594cf7c3d32bf5b3"
+    "c67a44443b23605a090c4c6ef120d0b0b9700e4589dbde031975b1d16a284d5960995ffc7a569bfd7e8ea2511459e6b457e5"
+    "7655e5c0f9ddbaf22ac5b091552fc7332b366016e9e573efa72483d8a5475b5e27690c0462003cf55f2a1fbba2f6e096b9ac"
+    "c4d1316d3ca6c899e290f04e053e2bd729d2df5b2ff7965f2d1df092c8a720a2dd3983ad91c8888fe0a19cb6551914c8ed20"
+    "8126c1beb5067509130417a7178d4d9cc725ecf37d68fd63fffc206373bfa85a1363c793de18a2b2e4916fc652bce5f53170"
+    "eefb5dbdd8e50adfa89253f7381084b79a2536783231116672a702b879ace318d8f0bd94b2754911720af3fa6341c7d9b6cb"
+    "a6022fe3ff6a3b7e6b26b15a9a8c81c94d9812f7435116895c66c142b136fcd3db3a21aeaa748cb718b5242f8b2322c6ee2a"
+    "d1438c9ec5511236f3fcaeb717fca2c3e90a439506a0910295974cecc2b9e12858b22936512467c8b430959e7fd343194737"
+    "aa4e0dd5bacf9f5c286eb779f8003e2132472f055bcbb2320153862e6fdd451781b45778609a277c1587d2c577178b82b0c0"
+    "01fb5697493c0095b4c72743a502caa2a780102d5ee4f51c85ff8793f394ba44b9eede5cef84c6947e7221e1b015eb6186b0"
+    "29b62029106f0a74848cb49877cf9c8e4f4a30e2eafc096daddd7034f6fab2b4fd4b5e25e621d056ca75865cfa681e231c73"
+    "c6c68f6305be4d411a0dc886b31e5a95b7e28e8e07d354c1a4b4a3cd1475f60bf5a9b84b20d5418fec20de359a7acb457b35"
+    "4df72528421e456b5224579d60a26d42cf1c78512340bace159d18ac8a7846d3f74f21332917d133eccb39285ea8c775bb8b"
+    "6556b39de6e54981bee1376f724d2304e35747efdba5e01a65e7e3854d0e4b0394014785abad25c43375638c4342a087e91e"
+    "dd196936c217c51fffb13c3b72c8a7f6f8dd8dc903275af8c66b833cfcd8dbb54c789fafe78fae288199340f315d860fe296"
+    "cde83c52a7043d44b20fa53d518dd016869afa9049dc3e54204dda9f20c8a2059e72c814920ae2c75156a727f8f01c2310bb"
+    "f365850f1ad30201ee54a49a84f76fa443b5736ac8f9979809ee2e2a6855494652e3d124227bf995adffa17e76cf58dd41d1"
+    "75e20b4da82aee4381b07fda667d9a342cddf741c08157b05820b6325ed7dae33b8abbea7032e9f5cb3f7d7d967404c1a5b7"
+    "3af709c8d5baba0ff7e69605384c2d2a90b74a64a462c7da2d7770aa1d9946b370815aac30786cf39098e26238d734884f19"
+    "59e14e8d32fe1841dadf1947c5ba7a942415c5d4c0dd37bc10e1ebf055e18951ad0c5e1b9872d56a67c6129247e987d8762f"
+    "9727be3ed732e82db5d1a694cdbf509946d41bc6f1bf1c9ab6b065f973c388aa4d4091233001dbe687f9f67794ac5a086b83"
+    "c3ac8493afd0a0e195b809f6c02e11bb997692b4f87f9e3d4dfbc944a6fdba97ef6ee0a67241a1d6a7ec6f54b625eb2e7f36"
+    "e53574fcaf9cc91a10601aef7cf8bda62d48d54c240d9f4ca572118b40127427180222afed0579486c76d66a3df3d7515dab"
+    "6e7434e76985f8fb93ba047cf737ee26b0e6033f6bd052bf8ea1967ac80ac539e3342de4c39e1058968a5fa98dcd10d2ff2d"
+    "3f86cf754d1ed69a5094b3de244034024e9ef5b959d1869810bcf26ee3a32a5cf97ed5c64ba4c470efa0f082a86e67986536"
+    "305c466b5cf508139bd4f3bc448642ef07e610f9a0e051b65fc3f9266034ced035baa8314b9e4c9ef406c0c7ffe1f6a58390"
+    "b80801184eba8d5c869ca4fabf73754ad2a04f6f966c9882a1f79d867ff8ef58a0bddcb978aca0a47c2646ee897ceb97b7c9"
+    "9e181f0421cee7ca4e9021105123c9dacf76bb95ce9059b8323a31df8d1f0372e2ae435211e806b54d58bbfaf9eedb66655e"
+    "446f6e4c8e465a98950da09fb0b45aefd04423358e558305ed1061bba0fba0db600fd3606554fcc50d37ec71abfdbfa1fee3"
+    "143dc244c6f35a4536c3a9a32712aa3ef0f95d38fec73d0551f76416a76d41dc83c17b86fe7b820ad1c436cf289b6acba00a"
+    "b4336c3b32a5fd7cd72f50eb1b301e0a6ab6ff20ebe4e94b741da8c4a446d6c7367952d124fa3caeb33c535aed69da86570f"
+    "2d6c23b1cadcb0967459439bedd9edca5284e244b8f9747868aba21aaae9b2a1b098d029c70a98029ff7a99bfa09e9a72120"
+    "df5cd1d2c1146d30f038ec5a55bdce698ed4b10ac4fd72747eda8558361473f6991a983d706cdd570fdb741354a79e0125d5"
+    "46cb5e1492eb1ad1cd3734b29532dde1bd617dba41ee57fdddb5741f4910248231013697935e534c3a21b2ee45843be6bf46"
+    "eb846c0bdf7d4994ed3eb9d8b9148fa0c66cc4d43743a212e3b1a42db3c167325469ea5ffa1a670774faf59ee8aebc89dbc7"
+    "e993"
+)
 SIG_FILE = "manifest-mldsa.sig"
 # The ML-DSA context names the product, so a signature made for one never checks for the other.
 CONTEXT_GNOC_CHAT = b"gnoc-chat-release"
@@ -285,8 +326,13 @@ def seed_from(ed25519_seed):
 def pinned_key():
     """The pinned public key as bytes, or None while there is none. The test suite pins one of its own."""
     text = RELEASE_PQ_KEY
-    if os.environ.get("GNOC_CODE_TESTING") == "1" and os.environ.get("GNOC_CODE_TEST_RELEASE_PQ_KEY"):
-        text = os.environ["GNOC_CODE_TEST_RELEASE_PQ_KEY"]
+    if os.environ.get("GNOC_CODE_TESTING") == "1":
+        if os.environ.get("GNOC_CODE_TEST_RELEASE_PQ_KEY"):
+            text = os.environ["GNOC_CODE_TEST_RELEASE_PQ_KEY"]
+        elif os.environ.get("GNOC_CODE_TEST_RELEASE_KEY"):
+            # a suite that signs with an Ed25519 key of its own cannot sign with the real key's post-quantum
+            # half, so with the Ed25519 key swapped and no post-quantum key named, none is checked
+            text = ""
     try:
         key = bytes.fromhex(text)
     except ValueError:

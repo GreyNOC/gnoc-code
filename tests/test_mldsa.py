@@ -57,17 +57,30 @@ class Algorithm(unittest.TestCase):
         self.assertEqual(derived, hashlib.sha512(b"gnoc-release-mldsa65-v1\0" + KAT_SEED).digest()[:32])
         self.assertNotEqual(derived, KAT_SEED)
 
+    def test_the_pin_is_the_one_the_release_builder_wrote_when_that_file_is_here(self):
+        built = os.path.expanduser("~/Desktop/BUG_BOUNTY/scripts/gnoc_release_pq.pub")
+        if not os.path.isfile(built):
+            self.skipTest("the release builder's pin is not on this machine")
+        with open(built, encoding="ascii") as fh:
+            want = "".join(ln.strip() for ln in fh if not ln.startswith("#"))
+        self.assertEqual(mldsa.RELEASE_PQ_KEY, want)
+
     def test_the_pin_is_empty_or_a_key_and_only_a_test_run_can_swap_it(self):
         self.assertIn(len(mldsa.RELEASE_PQ_KEY), (0, 2 * mldsa.PUB_LEN))
         swapped = mldsa.public_key(bytes(32)).hex()
-        old = {k: os.environ.get(k) for k in ("GNOC_CODE_TESTING", "GNOC_CODE_TEST_RELEASE_PQ_KEY")}
+        names = ("GNOC_CODE_TESTING", "GNOC_CODE_TEST_RELEASE_PQ_KEY", "GNOC_CODE_TEST_RELEASE_KEY")
+        old = {k: os.environ.get(k) for k in names}
         try:
-            os.environ.update(GNOC_CODE_TESTING="0", GNOC_CODE_TEST_RELEASE_PQ_KEY=swapped)
-            self.assertEqual((mldsa.pinned_key() or b"").hex(), mldsa.RELEASE_PQ_KEY)
+            os.environ.update(GNOC_CODE_TESTING="0", GNOC_CODE_TEST_RELEASE_PQ_KEY=swapped, GNOC_CODE_TEST_RELEASE_KEY="00" * 32)
+            self.assertEqual((mldsa.pinned_key() or b"").hex(), mldsa.RELEASE_PQ_KEY, "no switch, no swap")
             os.environ["GNOC_CODE_TESTING"] = "1"
             self.assertEqual(mldsa.pinned_key().hex(), swapped)
             os.environ["GNOC_CODE_TEST_RELEASE_PQ_KEY"] = "abcd"
             self.assertIsNone(mldsa.pinned_key())
+            del os.environ["GNOC_CODE_TEST_RELEASE_PQ_KEY"]
+            self.assertIsNone(mldsa.pinned_key(), "a swapped Ed25519 key with no post-quantum key named checks none")
+            del os.environ["GNOC_CODE_TEST_RELEASE_KEY"]
+            self.assertEqual((mldsa.pinned_key() or b"").hex(), mldsa.RELEASE_PQ_KEY)
         finally:
             for k, v in old.items():
                 if v is None:
@@ -133,8 +146,7 @@ class FirstRunWithBothKeys(unittest.TestCase):
     def test_without_a_pinned_key_the_file_is_never_asked_for(self):
         make_release(self.www)
         os.environ.pop("GNOC_CODE_TEST_RELEASE_PQ_KEY")
-        if not mldsa.RELEASE_PQ_KEY:
-            self.assertEqual(bootstrap.signed_manifest()["name"], "gnoc-chat")
+        self.assertEqual(bootstrap.signed_manifest()["name"], "gnoc-chat")
 
 
 class ReleaseWithBothKeys(unittest.TestCase):
@@ -184,8 +196,7 @@ class ReleaseWithBothKeys(unittest.TestCase):
         # with no pinned key the same folder verifies as it always did
         env = dict(self.env)
         env.pop("GNOC_CODE_TEST_RELEASE_PQ_KEY")
-        if not mldsa.RELEASE_PQ_KEY:
-            self.assertEqual(self.run_release("verify", self.site, env=env).returncode, 0)
+        self.assertEqual(self.run_release("verify", self.site, env=env).returncode, 0)
 
     def test_a_pin_that_is_not_this_keys_signs_nothing(self):
         env = dict(self.env, GNOC_CODE_TEST_RELEASE_PQ_KEY=mldsa.public_key(bytes(32)).hex())
